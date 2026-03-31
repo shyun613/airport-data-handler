@@ -168,7 +168,7 @@ def get_satellite_bgr(
     key = (round(lat, 6), round(lon, 6), zoom, width, height)
     if key not in _tile_cache:
         m = StaticMap(width, height, url_template=ESRI_SATELLITE_URL)
-        pil_img = m.render(zoom=zoom)
+        pil_img = m.render(zoom=zoom, center=[lon, lat])
         _tile_cache[key] = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
     return _tile_cache[key].copy()
 
@@ -388,6 +388,9 @@ def annotate_session(
     map_height: int,
     zoom: int,
 ) -> None:
+    # Keep tile cache scoped to one scene/folder session.
+    _tile_cache.clear()
+
     gt_data = load_gt_data(gt_path)
     n = len(gt_data)
     if n == 0:
@@ -416,74 +419,77 @@ def annotate_session(
 
     cv2.setMouseCallback(win_name, make_mouse_callback(state))
 
-    while True:
-        entry = gt_data[idx]
-        lat0, lon0 = entry["pose"][0], entry["pose"][1]
-        state.center_lat = lat0
-        state.center_lon = lon0
+    try:
+        while True:
+            entry = gt_data[idx]
+            lat0, lon0 = entry["pose"][0], entry["pose"][1]
+            state.center_lat = lat0
+            state.center_lon = lon0
 
-        if redraw or state.dirty:
-            # Compute cam_h from actual image for coordinate mapping
-            img_path = samples_root / entry["images"]
-            if img_path.exists():
-                tmp = cv2.imread(str(img_path))
-                if tmp is not None:
-                    h_orig, w_orig = tmp.shape[:2]
-                    state.cam_h = int(h_orig * width / w_orig)
-            # fallback if image missing
-            if state.cam_h == 0:
-                state.cam_h = int(width * 9 / 16)
+            if redraw or state.dirty:
+                # Compute cam_h from actual image for coordinate mapping
+                img_path = samples_root / entry["images"]
+                if img_path.exists():
+                    tmp = cv2.imread(str(img_path))
+                    if tmp is not None:
+                        h_orig, w_orig = tmp.shape[:2]
+                        state.cam_h = int(h_orig * width / w_orig)
+                # fallback if image missing
+                if state.cam_h == 0:
+                    state.cam_h = int(width * 9 / 16)
 
-            frame = render_frame(
-                entry=entry,
-                points=state.points,
-                samples_root=samples_root,
-                width=width,
-                map_height=map_height,
-                zoom=zoom,
-                drag_idx=state.drag_idx,
-                total_entries=n,
-                global_idx=idx,
-                scene_label=scene_label,
-            )
-            cv2.imshow(win_name, frame)
-            cv2.resizeWindow(win_name, width, frame.shape[0])
+                frame = render_frame(
+                    entry=entry,
+                    points=state.points,
+                    samples_root=samples_root,
+                    width=width,
+                    map_height=map_height,
+                    zoom=zoom,
+                    drag_idx=state.drag_idx,
+                    total_entries=n,
+                    global_idx=idx,
+                    scene_label=scene_label,
+                )
+                cv2.imshow(win_name, frame)
+                cv2.resizeWindow(win_name, width, frame.shape[0])
 
-            if state.dirty:
+                if state.dirty:
+                    save_points(gt_data, idx, state.points, gt_path)
+                    state.dirty = False
+
+                redraw = False
+
+            key = cv2.waitKey(30) & 0xFF
+
+            if key == ord("n") or key == 83:  # n or Right-arrow
                 save_points(gt_data, idx, state.points, gt_path)
-                state.dirty = False
+                if idx < n - 1:
+                    idx += 1
+                    state.points = load_points(idx)
+                    state.drag_idx = None
+                    state.dirty = False
+                    redraw = True
 
-            redraw = False
+            elif key == ord("p") or key == 81:  # p or Left-arrow
+                save_points(gt_data, idx, state.points, gt_path)
+                if idx > 0:
+                    idx -= 1
+                    state.points = load_points(idx)
+                    state.drag_idx = None
+                    state.dirty = False
+                    redraw = True
 
-        key = cv2.waitKey(30) & 0xFF
+            elif key == ord("q") or key == 27:  # q or Esc
+                save_points(gt_data, idx, state.points, gt_path)
+                break
 
-        if key == ord("n") or key == 83:  # n or Right-arrow
-            save_points(gt_data, idx, state.points, gt_path)
-            if idx < n - 1:
-                idx += 1
-                state.points = load_points(idx)
-                state.drag_idx = None
-                state.dirty = False
+            # Redraw whenever drag is active (smooth drag)
+            if state.drag_idx is not None:
                 redraw = True
+    finally:
+        cv2.destroyWindow(win_name)
+        _tile_cache.clear()
 
-        elif key == ord("p") or key == 81:  # p or Left-arrow
-            save_points(gt_data, idx, state.points, gt_path)
-            if idx > 0:
-                idx -= 1
-                state.points = load_points(idx)
-                state.drag_idx = None
-                state.dirty = False
-                redraw = True
-
-        elif key == ord("q") or key == 27:  # q or Esc
-            save_points(gt_data, idx, state.points, gt_path)
-            break
-
-        # Redraw whenever drag is active (smooth drag)
-        if state.drag_idx is not None:
-            redraw = True
-
-    cv2.destroyWindow(win_name)
     plane_path = get_plane_path(gt_path)
     annotated = sum(1 for e in gt_data if "planes_latlon" in e)
     print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
