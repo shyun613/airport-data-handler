@@ -194,33 +194,55 @@ def project_to_camera(
     """
     pose = entry["pose"]
     lat0, lon0 = pose[0], pose[1]
-    yaw_deg = pose[5]  # degrees
+    roll_deg, pitch_deg, yaw_deg = pose[3], pose[4], pose[5]  # degrees
+    roll = math.radians(roll_deg)
+    pitch = math.radians(pitch_deg)
     yaw = math.radians(yaw_deg)
+    print(f"  [pose] roll={roll_deg:.2f}°  pitch={pitch_deg:.2f}°  yaw={yaw_deg:.2f}°")
 
     enu = _latlon_to_enu(lat, lon, lat0, lon0)
 
-    # ENU → vehicle frame:  X_veh = R_z(yaw)^T @ X_enu
-    # (vehicle X=forward≈North-when-yaw=90, but nav yaw=0→East so we rotate by yaw)
+    # ENU → vehicle frame: pose RPY encodes R_enu2veh directly.
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
     cy, sy = math.cos(yaw), math.sin(yaw)
-    R_enu2veh = np.array(
-        [
-            [cy,  sy, 0.0, 0.0],
-            [-sy, cy, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
+
+    Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+    Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+    Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+    R_enu2veh_3x3 = Rx @ Ry @ Rz
+
+    # Lidar/vehicle frame is Left-Forward-Down: negate X to match convention.
+    R_enu2veh = np.eye(4)
+    R_enu2veh[:3, :3] = R_enu2veh_3x3
     veh_pt = R_enu2veh @ enu
+    veh_pt[0] = -veh_pt[0]
 
     L2C = np.array(entry["extrinsics"][0])  # 4×4 lidar→camera
     cam_pt = L2C @ veh_pt
+    cam_pt_inv = np.linalg.inv(L2C) @ veh_pt  # test: what if it's actually C2L?
+
+    print(f"  [proj] latlon=({lat:.6f}, {lon:.6f})")
+    print(f"         enu={enu[:3]}")
+    print(f"         veh={veh_pt[:3]}")
+    print(f"         cam(L2C)={cam_pt[:3]}")
+    print(f"         cam(inv)={cam_pt_inv[:3]}")
+    print(f"         L2C rotation:\n{L2C[:3, :3]}")
+    print(f"         L2C translation: {L2C[:3, 3]}")
 
     if cam_pt[2] <= 0.0:
+        print(f"  [proj] BEHIND CAMERA with L2C (cam_z={cam_pt[2]:.3f})")
+        if cam_pt_inv[2] > 0.0:
+            K = np.array(entry["intrinsics"][0])
+            u_inv = K[0, 0] * cam_pt_inv[0] / cam_pt_inv[2] + K[0, 2]
+            v_inv = K[1, 1] * cam_pt_inv[1] / cam_pt_inv[2] + K[1, 2]
+            print(f"  [proj] BUT inv(L2C) gives pixel=({int(round(u_inv))}, {int(round(v_inv))})")
         return None  # behind camera
 
     K = np.array(entry["intrinsics"][0])  # 3×3
     u = K[0, 0] * cam_pt[0] / cam_pt[2] + K[0, 2]
     v = K[1, 1] * cam_pt[1] / cam_pt[2] + K[1, 2]
+    print(f"  [proj] → pixel=({int(round(u))}, {int(round(v))})")
     return int(round(u)), int(round(v))
 
 

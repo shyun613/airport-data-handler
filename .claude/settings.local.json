@@ -34,7 +34,8 @@
       "Bash(grep -l tele /data/icn/annos/dcv/*/*/gt_meta.json)",
       "Bash(grep -h \"\"images\"\" /data/icn/annos/dcv/*/*/gt_meta.json)",
       "Bash(find /data/icn/ego -name *.mcap)",
-      "Bash(find /workspaces/airport_data_handler/data/icn/tmp -name *.json)"
+      "Bash(find /workspaces/airport_data_handler/data/icn/tmp -name *.json)",
+      "Bash(find /Users/albert/workspace/airport_data_handler -name gt_meta*.json -type f)"
     ]
   }
 }
