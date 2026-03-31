@@ -9,6 +9,7 @@ Controls:
   Left-click          (satellite)  Add green annotation point
   Shift + Left-click  (satellite)  Drag nearest point to new position
   Ctrl + Left-click   (satellite)  Delete nearest point
+  - / +                             Zoom out / in satellite map
   n / Right-arrow                  Next entry (auto-saves)
   p / Left-arrow                   Previous entry (auto-saves)
   q / Esc                          Quit (auto-saves)
@@ -19,6 +20,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -47,6 +51,69 @@ DRAG_RADIUS = 15              # pixels to detect nearest point for drag/delete
 STATUS_HEIGHT = 28
 STATUS_BG = (40, 40, 40)
 STATUS_FG = (220, 220, 220)
+DISPLAY_SCALE = 1.5
+
+# Cross-platform key codes for navigation.
+# OpenCV may return different values by backend/OS, so we check both full code
+# and low byte for robustness.
+KEY_NEXT = {ord("n"), ord("N"), 83, 2555904, 65363, 63235}
+KEY_PREV = {ord("p"), ord("P"), 81, 2424832, 65361, 63234}
+KEY_QUIT = {ord("q"), ord("Q"), 27}
+KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
+KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
+ZOOM_MIN = 3
+ZOOM_MAX = 20
+
+
+def _key_matches(key: int, candidates: set[int]) -> bool:
+    return key in candidates or (key & 0xFF) in candidates
+
+
+def _run_osascript(script: str) -> Optional[str]:
+    try:
+        return subprocess.check_output(
+            ["osascript", "-e", script],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return None
+
+
+def _terminal_app_name() -> Optional[str]:
+    term_program = os.environ.get("TERM_PROGRAM", "").lower()
+    if term_program in {"apple_terminal", "terminal", "apple_terminal.app"}:
+        return "Terminal"
+    if term_program in {"iterm.app", "iterm2"}:
+        return "iTerm2"
+    return None
+
+
+def _terminal_window_origin_on_macos() -> Optional[Tuple[int, int]]:
+    if sys.platform != "darwin":
+        return None
+    app_name = _terminal_app_name()
+    if not app_name:
+        return None
+    raw = _run_osascript(f'tell application "{app_name}" to get bounds of front window')
+    if not raw:
+        return None
+    nums = re.findall(r"-?\d+", raw)
+    if len(nums) < 2:
+        return None
+    return int(nums[0]), int(nums[1])
+
+
+def move_window_to_terminal_monitor(win_name: str) -> None:
+    """Best-effort: place OpenCV window near the terminal window on macOS."""
+    origin = _terminal_window_origin_on_macos()
+    if origin is None:
+        return
+    x, y = origin
+    try:
+        cv2.moveWindow(win_name, x + 20, y + 40)
+    except cv2.error:
+        pass
 
 # ---------------------------------------------------------------------------
 # Mercator helpers
@@ -280,8 +347,9 @@ def render_frame(
     status_text = (
         f"Scene: {scene_label}  |  "
         f"Entry: {global_idx + 1}/{total_entries}  |  "
+        f"Zoom: {zoom}  |  "
         f"Points: {len(points)}  |  "
-        f"[n]ext  [p]rev  [q]uit  |  "
+        f"[n]ext  [p]rev  [q]uit  [+]/[-] zoom  |  "
         f"click=add  shift+click=drag  ctrl+click=del"
     )
     cv2.putText(
@@ -387,7 +455,8 @@ def annotate_session(
     width: int,
     map_height: int,
     zoom: int,
-) -> None:
+    window_on_terminal_monitor: bool,
+) -> bool:
     # Keep tile cache scoped to one scene/folder session.
     _tile_cache.clear()
 
@@ -395,12 +464,14 @@ def annotate_session(
     n = len(gt_data)
     if n == 0:
         print(f"[warn] empty gt file: {gt_path}")
-        return
+        return False
 
     scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
     win_name = f"Annotate Planes — {scene_label}"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, width, width)  # initial; will adjust per frame
+    if window_on_terminal_monitor:
+        move_window_to_terminal_monitor(win_name)
 
     state = AnnotatorState()
     state.width = width
@@ -409,6 +480,7 @@ def annotate_session(
 
     idx = 0
     redraw = True
+    should_exit = False
 
     # Load existing points for first entry
     def load_points(i: int) -> List[Tuple[float, float]]:
@@ -444,14 +516,14 @@ def annotate_session(
                     samples_root=samples_root,
                     width=width,
                     map_height=map_height,
-                    zoom=zoom,
+                    zoom=state.zoom,
                     drag_idx=state.drag_idx,
                     total_entries=n,
                     global_idx=idx,
                     scene_label=scene_label,
                 )
-                cv2.imshow(win_name, frame)
                 cv2.resizeWindow(win_name, width, frame.shape[0])
+                cv2.imshow(win_name, frame)
 
                 if state.dirty:
                     save_points(gt_data, idx, state.points, gt_path)
@@ -459,9 +531,9 @@ def annotate_session(
 
                 redraw = False
 
-            key = cv2.waitKey(30) & 0xFF
+            key = cv2.waitKeyEx(30)
 
-            if key == ord("n") or key == 83:  # n or Right-arrow
+            if _key_matches(key, KEY_NEXT):  # n or Right-arrow
                 save_points(gt_data, idx, state.points, gt_path)
                 if idx < n - 1:
                     idx += 1
@@ -470,7 +542,7 @@ def annotate_session(
                     state.dirty = False
                     redraw = True
 
-            elif key == ord("p") or key == 81:  # p or Left-arrow
+            elif _key_matches(key, KEY_PREV):  # p or Left-arrow
                 save_points(gt_data, idx, state.points, gt_path)
                 if idx > 0:
                     idx -= 1
@@ -479,8 +551,19 @@ def annotate_session(
                     state.dirty = False
                     redraw = True
 
-            elif key == ord("q") or key == 27:  # q or Esc
+            elif _key_matches(key, KEY_ZOOM_OUT):  # - : zoom out (see wider area)
+                if state.zoom > ZOOM_MIN:
+                    state.zoom -= 1
+                    redraw = True
+
+            elif _key_matches(key, KEY_ZOOM_IN):  # +/= : zoom in
+                if state.zoom < ZOOM_MAX:
+                    state.zoom += 1
+                    redraw = True
+
+            elif _key_matches(key, KEY_QUIT):  # q or Esc
                 save_points(gt_data, idx, state.points, gt_path)
+                should_exit = True
                 break
 
             # Redraw whenever drag is active (smooth drag)
@@ -493,6 +576,7 @@ def annotate_session(
     plane_path = get_plane_path(gt_path)
     annotated = sum(1 for e in gt_data if "planes_latlon" in e)
     print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
+    return should_exit
 
 
 # ---------------------------------------------------------------------------
@@ -516,15 +600,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--width", type=int, default=800,
-        help="Display window width in pixels (default: 800).",
+        help="Base display width in pixels before 1.5x scaling (default: 800).",
     )
     parser.add_argument(
         "--map-height", type=int, default=400,
-        help="Satellite map height in pixels (default: 400).",
+        help="Base satellite height in pixels before 1.5x scaling (default: 400).",
     )
     parser.add_argument(
         "--zoom", type=int, default=18,
-        help="Satellite map zoom level (default: 18).",
+        help="Satellite map zoom level (default: 18, smaller is zoomed out).",
+    )
+    parser.add_argument(
+        "--window-on-terminal-monitor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Try to open the annotation window on the same monitor as the current "
+            "terminal (default: enabled)."
+        ),
     )
     return parser.parse_args()
 
@@ -532,6 +625,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     samples_root = Path(args.samples_root).resolve()
+    scaled_width = max(1, int(round(args.width * DISPLAY_SCALE)))
+    scaled_map_height = max(1, int(round(args.map_height * DISPLAY_SCALE)))
 
     if args.gt_json:
         gt_jsons = [Path(args.gt_json).resolve()]
@@ -554,13 +649,16 @@ def main() -> int:
         scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
         print(f"\n[{scene_label}]")
         try:
-            annotate_session(
+            should_exit = annotate_session(
                 gt_path=gt_path,
                 samples_root=samples_root,
-                width=args.width,
-                map_height=args.map_height,
+                width=scaled_width,
+                map_height=scaled_map_height,
                 zoom=args.zoom,
+                window_on_terminal_monitor=args.window_on_terminal_monitor,
             )
+            if should_exit:
+                break
         except KeyboardInterrupt:
             print("\n[Interrupted]")
             break
