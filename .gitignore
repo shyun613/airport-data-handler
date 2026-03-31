@@ -1,0 +1,12 @@
+# Track Python code only
+*
+!*/
+!*.py
+!.gitignore
+
+# Always ignore large/generated/runtime folders
+build/**
+custom_msgs/**
+install/**
+log/**
+data/**
