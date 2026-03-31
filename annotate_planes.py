@@ -4,6 +4,8 @@
 Displays camera image (top) + satellite map (bottom) for each entry in gt_meta.json.
 Click on the satellite map to annotate ground plane points (planes_latlon).
 Results are saved to gt_meta_plane.json (original gt_meta.json is never modified).
+When moving to next frame, points are carried forward and out-of-view points
+for the next satellite panel are removed.
 
 Controls:
   Left-click          (satellite)  Add green annotation point
@@ -397,6 +399,27 @@ def _nearest_point_idx(
     return best_idx
 
 
+def _filter_points_in_sat_view(
+    points: List[Tuple[float, float]],
+    center_lat: float,
+    center_lon: float,
+    zoom: int,
+    width: int,
+    sat_h: int,
+) -> List[Tuple[float, float]]:
+    """Keep only points that fall within current satellite panel bounds."""
+    kept: List[Tuple[float, float]] = []
+    for lat, lon in points:
+        px, py = latlon_to_pixel(
+            lat, lon,
+            center_lat, center_lon,
+            zoom, width, sat_h,
+        )
+        if 0 <= px < width and 0 <= py < sat_h:
+            kept.append((lat, lon))
+    return kept
+
+
 def make_mouse_callback(state: AnnotatorState):
     def on_mouse(event, x, y, flags, _param):
         # Convert window y to satellite-panel-local y
@@ -420,7 +443,7 @@ def make_mouse_callback(state: AnnotatorState):
                 if idx is not None:
                     state.drag_idx = idx
             else:
-                # Add new point
+                # Add new point immediately on click.
                 lat, lon = pixel_to_latlon(
                     x, sat_y,
                     state.center_lat, state.center_lon,
@@ -499,17 +522,6 @@ def annotate_session(
             state.center_lon = lon0
 
             if redraw or state.dirty:
-                # Compute cam_h from actual image for coordinate mapping
-                img_path = samples_root / entry["images"]
-                if img_path.exists():
-                    tmp = cv2.imread(str(img_path))
-                    if tmp is not None:
-                        h_orig, w_orig = tmp.shape[:2]
-                        state.cam_h = int(h_orig * width / w_orig)
-                # fallback if image missing
-                if state.cam_h == 0:
-                    state.cam_h = int(width * 9 / 16)
-
                 frame = render_frame(
                     entry=entry,
                     points=state.points,
@@ -522,6 +534,9 @@ def annotate_session(
                     global_idx=idx,
                     scene_label=scene_label,
                 )
+                # Derive camera panel height from the rendered frame itself so
+                # mouse-hit testing always matches the displayed layout.
+                state.cam_h = max(1, frame.shape[0] - STATUS_HEIGHT - map_height)
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
 
@@ -536,8 +551,21 @@ def annotate_session(
             if _key_matches(key, KEY_NEXT):  # n or Right-arrow
                 save_points(gt_data, idx, state.points, gt_path)
                 if idx < n - 1:
-                    idx += 1
-                    state.points = load_points(idx)
+                    next_idx = idx + 1
+                    next_entry = gt_data[next_idx]
+                    next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
+                    # Carry current points forward to next frame to speed up labeling.
+                    state.points = _filter_points_in_sat_view(
+                        points=state.points,
+                        center_lat=next_lat0,
+                        center_lon=next_lon0,
+                        zoom=state.zoom,
+                        width=width,
+                        sat_h=map_height,
+                    )
+                    idx = next_idx
+                    # Persist the carried+filtered points for the next frame.
+                    save_points(gt_data, idx, state.points, gt_path)
                     state.drag_idx = None
                     state.dirty = False
                     redraw = True
