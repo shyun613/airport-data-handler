@@ -14,7 +14,6 @@ from typing import List, Tuple
 
 
 NAV_FUSION_TOPIC = "/thor/sensor/nav/nav_fusion"
-NAV_FUSION_TYPE = "custom_msgs/msg/Nav"
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,8 +58,6 @@ def check_session(
     bag_dir: Path,
     min_gap_ns: int,
     rosbag2_py,
-    deserialize_message,
-    get_message,
 ) -> Tuple[int, List[Tuple[float, float, float]]]:
     """Return (msg_count, [(ts_sec, gap_ms, prev_ts_sec), ...]) for gaps > min_gap_ns."""
     storage_id = parse_storage_id(bag_dir / "metadata.yaml")
@@ -108,8 +105,6 @@ def main() -> int:
 
     try:
         import rosbag2_py
-        from rclpy.serialization import deserialize_message
-        from rosidl_runtime_py.utilities import get_message
     except ImportError as exc:
         print(
             "[ERROR] Missing ROS2/Python dependencies. "
@@ -127,7 +122,7 @@ def main() -> int:
     total_gaps = 0
     for bag_dir in sessions:
         print(f"\n[session] {bag_dir.parent.name}/{bag_dir.name}")
-        msg_count, gaps = check_session(bag_dir, min_gap_ns, rosbag2_py, deserialize_message, get_message)
+        msg_count, gaps = check_session(bag_dir, min_gap_ns, rosbag2_py)
         print(f"  nav_fusion messages: {msg_count}")
 
         if not gaps:

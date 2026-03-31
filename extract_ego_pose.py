@@ -24,11 +24,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import struct
+
 import numpy as np
 import yaml
 
 NAV_FUSION_TOPIC = "/thor/sensor/nav/nav_fusion"
-NAV_FUSION_TYPE = "custom_msgs/msg/Nav"
 
 SESSION_RE = re.compile(r"_(\d{8})_(\d{6})")
 
@@ -94,6 +95,45 @@ def match_sessions(
                 )
 
     return pairs
+
+
+# ---------------------------------------------------------------------------
+# Nav CDR deserializer (replaces custom_msgs build dependency)
+# ---------------------------------------------------------------------------
+
+_CDR_BASE = 4  # CDR encapsulation header size; alignment is measured from this offset
+
+
+def _cdr_align(pos: int, size: int) -> int:
+    """Align pos to a multiple of size, measured from _CDR_BASE (byte 4).
+
+    ROS2 CDR alignment is relative to the start of the message data (byte 4),
+    not from the absolute start of the buffer (byte 0).
+    """
+    rel = pos - _CDR_BASE
+    return _CDR_BASE + ((rel + size - 1) & ~(size - 1))
+
+
+def parse_nav_cdr(data: bytes) -> Tuple[float, float, float, float, float, float]:
+    """Parse CDR-encoded custom_msgs/msg/Nav without the custom_msgs build.
+
+    Returns (lat, lon, alt, roll, pitch, yaw).
+
+    CDR layout (XCDR1 little-endian, alignment relative to byte 4):
+      [0-3]  CDR encapsulation header
+      [4-7]  Header.stamp.sec   (int32)
+      [8-11] Header.stamp.nanosec (uint32)
+      [12..] Header.frame_id   (uint32 len + chars incl. null)
+      [pad]  align to 8 bytes from byte 4
+      [6×8]  lat, lon, alt, roll, pitch, yaw (float64)
+    """
+    pos = _CDR_BASE                                  # skip CDR header
+    pos += 8                                         # skip stamp.sec + nanosec
+    pos = _cdr_align(pos, 4)                         # align for frame_id length
+    str_len = struct.unpack_from('<I', data, pos)[0]
+    pos += 4 + str_len                               # skip length + string bytes
+    pos = _cdr_align(pos, 8)                         # align for float64
+    return struct.unpack_from('<6d', data, pos)      # lat, lon, alt, roll, pitch, yaw
 
 
 # ---------------------------------------------------------------------------
@@ -173,8 +213,6 @@ def read_nav_fusion(
     bag_dir: Path,
     storage_id: str,
     rosbag2_py,
-    deserialize_message,
-    get_message,
 ) -> List[NavPose]:
     """Read all nav_fusion messages from a bag session, sorted by timestamp."""
     reader = rosbag2_py.SequentialReader()
@@ -193,7 +231,6 @@ def read_nav_fusion(
         return []
 
     total = parse_total_message_count(bag_dir / "metadata.yaml")
-    msg_class = get_message(NAV_FUSION_TYPE)
     poses: List[NavPose] = []
 
     with tqdm(total=total, unit="msg", desc="  reading MCAP", leave=False) as pbar:
@@ -202,15 +239,15 @@ def read_nav_fusion(
             pbar.update(1)
             if topic != NAV_FUSION_TOPIC:
                 continue
-            msg = deserialize_message(data, msg_class)
+            lat, lon, alt, roll, pitch, yaw = parse_nav_cdr(data)
             poses.append(NavPose(
                 timestamp_ns=ts_ns,
-                lat=msg.lat,
-                lon=msg.lon,
-                alt=msg.alt,
-                roll=msg.roll,
-                pitch=msg.pitch,
-                yaw=msg.yaw,
+                lat=lat,
+                lon=lon,
+                alt=alt,
+                roll=roll,
+                pitch=pitch,
+                yaw=yaw,
             ))
 
     poses.sort(key=lambda p: p.timestamp_ns)
@@ -260,8 +297,6 @@ def process_session(
     cameras: Optional[List[str]],
     intrinsics_map: Dict[str, List[List[float]]],
     rosbag2_py,
-    deserialize_message,
-    get_message,
 ) -> Dict[str, List[dict]]:
     print(f"\nProcessing session: {samples_dir.name}")
     print(f"  ego: {ego_dir}")
@@ -276,7 +311,7 @@ def process_session(
 
     # Read nav_fusion from MCAP
     storage_id = parse_storage_id(ego_dir / "metadata.yaml")
-    poses = read_nav_fusion(ego_dir, storage_id, rosbag2_py, deserialize_message, get_message)
+    poses = read_nav_fusion(ego_dir, storage_id, rosbag2_py)
     if not poses:
         print("  [warn] no nav_fusion messages found, skipping session")
         return {}
@@ -439,8 +474,6 @@ def main() -> int:
 
     try:
         import rosbag2_py
-        from rclpy.serialization import deserialize_message
-        from rosidl_runtime_py.utilities import get_message
     except ImportError as exc:
         print(
             "[ERROR] Missing ROS2/Python dependencies. "
@@ -470,8 +503,6 @@ def main() -> int:
             cameras=cameras,
             intrinsics_map=intrinsics_map,
             rosbag2_py=rosbag2_py,
-            deserialize_message=deserialize_message,
-            get_message=get_message,
         )
         if entries_by_camera:
             scene = samples_dir.name

@@ -1,0 +1,292 @@
+# ROS Bag Parser — 사용 가이드
+
+이 저장소는 ROS2 MCAP 백에서 ego pose / 이미지를 추출하고, 어노테이션·시각화를 수행하는 툴 모음입니다.
+
+## 데이터 구조
+
+```
+data/icn/
+├── ego/
+│   ├── cam_intrinsic.yaml                        # 카메라 내부 파라미터
+│   └── {date}/{session}/
+│       ├── metadata.yaml                         # ROS2 bag 메타데이터
+│       ├── *.mcap                                # ROS2 MCAP bag 파일
+│       └── calibrations/
+│           └── l2c_extrinsic.yaml                # Lidar→Camera 외부 파라미터
+└── samples/
+    └── {date}/{session}/{camera}/
+        └── {timestamp_ns}.jpg                    # 샘플 이미지
+
+data/icn/annos/dcv/{date}/{session}/{camera}/
+├── gt_meta.json                                  # extract_ego_pose.py 출력
+└── gt_meta_plane.json                            # annotate_planes.py 출력 (planes_latlon 포함)
+```
+
+---
+
+## 스크립트 목록
+
+| 스크립트 | 역할 | ROS2 필요 |
+|----------|------|-----------|
+| `extract_ego_pose.py` | MCAP에서 ego pose 추출 → `gt_meta.json` 생성 | ✅ |
+| `check_nav_gaps.py` | nav_fusion 타임스탬프 갭 검사 | ✅ |
+| `extract_ros2_images.py` | MCAP에서 이미지 추출 → JPG 저장 | ✅ |
+| `visualize_ego_pose.py` | 이미지 + 위성사진 합성 시각화 → JPEG 저장 | ❌ |
+| `annotate_planes.py` | 위성사진 위 ground plane 포인트 인터랙티브 어노테이션 | ❌ |
+
+> ROS2가 필요한 스크립트는 실행 전 `source /opt/ros/humble/setup.bash` 필요.
+
+---
+
+## 1. `extract_ego_pose.py` — Ego Pose 추출
+
+ROS2 MCAP 백에서 `nav_fusion` 메시지를 읽어 샘플 이미지와 타임스탬프 매칭 후 `gt_meta.json` 생성.
+
+**출력 포맷** (`gt_meta.json` 엔트리):
+```json
+{
+  "token": 1764138454,
+  "scene": "_20251126_152732_20hz",
+  "pose": [lat, lon, alt, roll, pitch, yaw],
+  "images": "251126/_20251126_152732_20hz/front/1764138454330327245.jpg",
+  "intrinsics": [[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]],
+  "extrinsics": [[[...4x4 L2C matrix...]]]
+}
+```
+
+```bash
+python extract_ego_pose.py \
+  --ego-root      data/icn/ego \
+  --samples-root  data/icn/samples \
+  --intrinsics    data/icn/ego/cam_intrinsic.yaml \
+  --output-dir    data/icn/annos/dcv
+
+# 특정 카메라만 처리
+python extract_ego_pose.py \
+  --ego-root     data/icn/ego \
+  --samples-root data/icn/samples \
+  --camera       front,tele \
+  --output-dir   data/icn/annos/dcv
+
+# 모든 카메라 (8개)
+python extract_ego_pose.py ... --camera all
+```
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--ego-root` | `data/icn/ego` | MCAP 세션 루트 디렉토리 |
+| `--samples-root` | `data/icn/samples` | 샘플 이미지 루트 |
+| `--intrinsics` | `data/icn/ego/cam_intrinsic.yaml` | 카메라 내부 파라미터 YAML |
+| `--output-dir` | `output/icn` | 출력 루트 (`{dir}/{date}/{scene}/{camera}/gt_meta.json`) |
+| `--camera` | *(자동 탐색)* | 처리할 카메라 (쉼표 구분 또는 `all`) |
+| `--session-gap-sec` | `60` | 세션 폴더명 타임스탬프 매칭 허용 오차(초) |
+
+---
+
+## 2. `check_nav_gaps.py` — Nav Fusion 갭 검사
+
+MCAP 백의 `nav_fusion` 토픽에서 연속 메시지 간 타임스탬프 갭을 검사해 보고.
+
+```bash
+# 전체 세션 스캔
+python check_nav_gaps.py \
+  --ego-root data/icn/ego
+
+# 단일 세션
+python check_nav_gaps.py \
+  --bag-dir data/icn/ego/251126/_20251126_152732_20hz
+
+# 기준값 변경 (200ms 초과만 보고)
+python check_nav_gaps.py \
+  --ego-root data/icn/ego \
+  --min-gap-ms 200
+```
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--ego-root` | *(필수)* | 세션 루트 (재귀 탐색) |
+| `--bag-dir` | *(필수)* | 단일 백 디렉토리 (`--ego-root`와 택1) |
+| `--min-gap-ms` | `100` | 이 값(ms) 초과 갭만 보고 |
+
+---
+
+## 3. `extract_ros2_images.py` — 이미지 추출
+
+MCAP 백에서 이미지 토픽(`sensor_msgs/msg/Image`, `CompressedImage`)을 찾아 JPG로 저장.
+
+```bash
+# 기본 실행 (1 Hz 샘플링)
+python extract_ros2_images.py \
+  --bags-root  /data/bags \
+  --images-root /data/images
+
+# 모든 프레임 저장 (샘플링 비활성화)
+python extract_ros2_images.py \
+  --bags-root  /data/bags \
+  --images-root /data/images \
+  --target-hz 0
+
+# 실제 저장 없이 처리 목록만 확인
+python extract_ros2_images.py \
+  --bags-root /data/bags \
+  --images-root /data/images \
+  --dry-run
+```
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--bags-root` | `/data/bags` | ROS2 백 세션 루트 |
+| `--images-root` | `/data/images` | 이미지 저장 루트 |
+| `--target-hz` | `1.0` | 샘플링 주파수 (≤0 이면 전체 저장) |
+| `--overwrite` | `False` | 동일 타임스탬프 파일 덮어쓰기 |
+| `--dry-run` | `False` | 실제 저장 없이 결과 예측만 출력 |
+
+출력 구조: `{images-root}/{bag_rel_path}/{camera_name}/{timestamp_ns}.jpg`
+
+---
+
+## 4. `visualize_ego_pose.py` — Ego Pose 시각화
+
+`gt_meta.json`의 각 엔트리에 대해 **카메라 이미지(위) + 위성사진 위에 빨간 점(아래)** 을 합성해 JPEG로 저장.
+
+```bash
+# 단일 파일
+python visualize_ego_pose.py \
+  --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
+  --samples-root data/icn/samples \
+  --output-dir output/viz
+
+# 전체 재귀 처리
+python visualize_ego_pose.py \
+  --gt-root    data/icn/annos/dcv \
+  --samples-root data/icn/samples \
+  --output-dir output/viz
+
+# 빠른 샘플링 (50개마다 1개, 최대 10개)
+python visualize_ego_pose.py \
+  --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
+  --samples-root data/icn/samples \
+  --output-dir /tmp/viz_test \
+  --every-n 50 --max-count 10
+```
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--gt-json` | *(필수)* | 단일 `gt_meta.json` 경로 |
+| `--gt-root` | *(필수)* | 재귀 탐색 루트 (`--gt-json`과 택1) |
+| `--samples-root` | `data/icn/samples` | 카메라 이미지 루트 |
+| `--output-dir` | *(필수)* | 출력 루트 (samples 폴더 구조 미러링) |
+| `--width` | `960` | 출력 이미지 폭 (px) |
+| `--map-height` | `480` | 위성사진 높이 (px) |
+| `--zoom` | `18` | 위성사진 줌 레벨 |
+| `--every-n` | `1` | N번째 엔트리마다 처리 (1=전체) |
+| `--max-count` | `0` | 파일당 최대 처리 수 (0=무제한) |
+
+---
+
+## 5. `annotate_planes.py` — Ground Plane 어노테이션
+
+인터랙티브 GUI로 위성사진에서 마우스 클릭으로 `planes_latlon` 좌표를 어노테이션.
+결과는 `gt_meta_plane.json`에 저장되며 **원본 `gt_meta.json`은 변경되지 않음**.
+
+```bash
+# 단일 파일 (카메라별로 실행)
+python annotate_planes.py \
+  --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
+  --samples-root data/icn/samples
+
+# 전체 재귀 처리 (세션을 순서대로 진행)
+python annotate_planes.py \
+  --gt-root    data/icn/annos/dcv \
+  --samples-root data/icn/samples
+```
+
+| 옵션 | 기본값 | 설명 |
+|------|--------|------|
+| `--gt-json` | *(필수)* | 단일 `gt_meta.json` 경로 |
+| `--gt-root` | *(필수)* | 재귀 탐색 루트 (`--gt-json`과 택1) |
+| `--samples-root` | `data/icn/samples` | 카메라 이미지 루트 |
+| `--width` | `800` | 창 너비 (px) |
+| `--map-height` | `400` | 위성사진 높이 (px) |
+| `--zoom` | `18` | 위성사진 줌 레벨 |
+
+### 창 레이아웃
+
+```
+┌──────────────────────────────────┐
+│  [상태바] Scene | Entry N/M | ...│
+├──────────────────────────────────┤
+│                                  │
+│   카메라 이미지                   │  ← 투영된 녹색 점 표시
+│                                  │
+├──────────────────────────────────┤
+│                                  │
+│   위성사진                        │  ← 빨간 점(자차) + 녹색 점(어노테이션)
+│                                  │
+└──────────────────────────────────┘
+```
+
+### 마우스 조작
+
+| 조작 | 동작 |
+|------|------|
+| 위성사진 **클릭** | 녹색 포인트 추가 |
+| **Shift** + 클릭 | 가장 가까운 포인트 드래그 시작 |
+| **Ctrl** + 클릭 | 가장 가까운 포인트 삭제 |
+
+### 키보드 단축키
+
+| 키 | 동작 |
+|----|------|
+| `n` 또는 `→` | 다음 엔트리 (자동 저장) |
+| `p` 또는 `←` | 이전 엔트리 (자동 저장) |
+| `q` 또는 `Esc` | 종료 (자동 저장) |
+
+### 저장 동작
+
+- 클릭·드래그·삭제 즉시 `gt_meta_plane.json`에 저장
+- 이미 `gt_meta_plane.json`이 존재하면 해당 파일에서 기존 어노테이션 불러옴
+- `gt_meta.json`은 절대 수정되지 않음
+
+### 출력 포맷 (`gt_meta_plane.json` 추가 필드)
+
+```json
+{
+  "token": 1764138454,
+  "pose": [...],
+  "images": "...",
+  "planes_latlon": [
+    [37.4615, 126.4403],
+    [37.4618, 126.4407]
+  ]
+}
+```
+
+---
+
+## 일반적인 워크플로우
+
+```
+1. extract_ros2_images.py   MCAP → JPG 이미지 추출
+          ↓
+2. check_nav_gaps.py        nav_fusion 갭 검사 (품질 확인)
+          ↓
+3. extract_ego_pose.py      MCAP + 이미지 → gt_meta.json 생성
+          ↓
+4. visualize_ego_pose.py    gt_meta.json → 합성 이미지 (검수)
+          ↓
+5. annotate_planes.py       gt_meta.json → gt_meta_plane.json (어노테이션)
+```
+
+---
+
+## 의존성
+
+```bash
+# ROS2 불필요 스크립트
+python3 -m pip install Pillow staticmap tqdm opencv-python numpy
+
+# ROS2 필요 스크립트 (ROS2 Humble 환경)
+source /opt/ros/humble/setup.bash
+# rosbag2_py, rclpy, cv_bridge, rosidl_runtime_py 는 ROS2와 함께 설치됨
+```

@@ -1,12 +1,14 @@
-# Track Python code only
-*
-!*/
-!*.py
-!.gitignore
+# Build/runtime outputs
+/build/
+/install/
+/log/
+/data
+/data/
 
-# Always ignore large/generated/runtime folders
-build/**
-custom_msgs/**
-install/**
-log/**
-data/**
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+
+# OS artifacts
+.DS_Store

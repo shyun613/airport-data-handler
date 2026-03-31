@@ -1,0 +1,40 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /workspaces/ros_bag_parser/data/icn/ego -type f -exec ls -lh {})",
+      "Read(//workspaces/ros_bag_parser/**)",
+      "Bash(sort -k2)",
+      "Bash(find /workspaces/ros_bag_parser/data/icn/samples -type f -exec ls -lh {})",
+      "Bash(__NEW_LINE_b2572704531cca7b__ echo:*)",
+      "Bash(wc -l __NEW_LINE_b2572704531cca7b__ echo -e \"\\\\n=== SAMPLES Directory File Counts ===\" echo \"Image files \\(JPG\\):\")",
+      "Bash(wc -l __NEW_LINE_b2572704531cca7b__ echo -e \"\\\\n=== SAMPLES_RAW Directory File Counts ===\" echo \"Image files \\(JPG\\):\")",
+      "Bash(wc -l __NEW_LINE_b2572704531cca7b__ echo -e \"\\\\n=== KEEP Directory File Counts ===\" echo \"Image files \\(JPG\\):\")",
+      "Bash(ls /workspaces/ros_bag_parser/*.py)",
+      "Bash(python3 -c \":*)",
+      "Bash(ls /workspaces/ros_bag_parser/data/icn/ego/251126/_20251126_145438/*.yaml)",
+      "Bash(python3 -m pip list)",
+      "Bash(grep -i mcap python3 -m pip install mcap-ros2-support)",
+      "Bash(source /opt/ros/humble/setup.bash)",
+      "Read(//opt/ros/humble/**)",
+      "Bash(python3 -m pip install mcap-ros2-support)",
+      "Bash(/opt/ros/humble/local/bin/python3 -m pip list)",
+      "Bash(python3.10 -m pip list)",
+      "Bash(apt-get update:*)",
+      "Bash(apt-cache search:*)",
+      "Bash(apt-get install:*)",
+      "Bash(python3:*)",
+      "Bash(pip list:*)",
+      "Bash(ls -la /workspaces/ros_bag_parser/*.py)",
+      "Bash(pip install:*)",
+      "Bash(pip3 install:*)",
+      "Read(//etc/**)",
+      "Bash(timedatectl)",
+      "Bash(grep -r planes_latlon /data/icn/annos/dcv --include=*.json)",
+      "Bash(find /data/icn/samples/251126/_20251126_152732_20hz/front -name *.jpg)",
+      "Bash(grep -l tele /data/icn/annos/dcv/*/*/gt_meta.json)",
+      "Bash(grep -h \"\"images\"\" /data/icn/annos/dcv/*/*/gt_meta.json)",
+      "Bash(find /data/icn/ego -name *.mcap)",
+      "Bash(find /workspaces/ros_bag_parser/data/icn/tmp -name *.json)"
+    ]
+  }
+}
