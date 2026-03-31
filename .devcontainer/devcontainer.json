@@ -5,7 +5,8 @@
   "mounts": [
     "source=airport-data-handler-vscode-server,target=/root/.vscode-server,type=volume",
     "source=airport-data-handler-codex-home,target=/root/.codex,type=volume",
-    "source=/Users/albert/data,target=/data,type=bind"
+    "source=/Users/albert/data,target=/data,type=bind",
+    "source=${localEnv:HOME}/.claude,target=/root/.claude,type=bind"
   ],
   "customizations": {
     "vscode": {
