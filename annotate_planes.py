@@ -256,13 +256,35 @@ def load_gt_data(gt_path: Path) -> List[dict]:
     return json.loads(load_from.read_text(encoding="utf-8"))
 
 
+def _remove_points_globally(
+    gt_data: List[dict],
+    deleted: List[Tuple[float, float]],
+    tol: float = 1e-9,
+) -> None:
+    """Remove deleted points from every entry in gt_data."""
+    for entry in gt_data:
+        if "planes_latlon" not in entry:
+            continue
+        kept = [
+            p for p in entry["planes_latlon"]
+            if not any(abs(p[0] - d[0]) < tol and abs(p[1] - d[1]) < tol for d in deleted)
+        ]
+        if kept:
+            entry["planes_latlon"] = kept
+        else:
+            del entry["planes_latlon"]
+
+
 def save_points(
     gt_data: List[dict],
     idx: int,
     points: List[Tuple[float, float]],
     gt_path: Path,
+    deleted: Optional[List[Tuple[float, float]]] = None,
 ) -> None:
     """Persist current entry's planes_latlon to gt_meta_plane.json immediately."""
+    if deleted:
+        _remove_points_globally(gt_data, deleted)
     if points:
         gt_data[idx]["planes_latlon"] = [[lat, lon] for lat, lon in points]
     elif "planes_latlon" in gt_data[idx]:
@@ -378,6 +400,8 @@ class AnnotatorState:
         self.center_lat: float = 0.0
         self.center_lon: float = 0.0
         self.dirty: bool = False     # points changed since last save
+        self.deleted: List[Tuple[float, float]] = []  # globally deleted points
+        
 
 
 def _nearest_point_idx(
@@ -432,10 +456,11 @@ def make_mouse_callback(state: AnnotatorState):
 
         if event == cv2.EVENT_LBUTTONDOWN and in_sat:
             if ctrl:
-                # Delete nearest point
+                # Delete nearest point (propagates to all frames)
                 idx = _nearest_point_idx(state, x, sat_y)
                 if idx is not None:
-                    state.points.pop(idx)
+                    removed = state.points.pop(idx)
+                    state.deleted.append(removed)
                     state.dirty = True
             elif shift:
                 # Start drag on nearest point
@@ -522,6 +547,17 @@ def annotate_session(
             state.center_lon = lon0
 
             if redraw or state.dirty:
+                # Compute cam_h from actual image for coordinate mapping
+                img_path = samples_root / entry["images"]
+                if img_path.exists():
+                    tmp = cv2.imread(str(img_path))
+                    if tmp is not None:
+                        h_orig, w_orig = tmp.shape[:2]
+                        state.cam_h = int(h_orig * width / w_orig)
+                # fallback if image missing
+                if state.cam_h == 0:
+                    state.cam_h = int(width * 9 / 16)
+
                 frame = render_frame(
                     entry=entry,
                     points=state.points,
@@ -534,14 +570,12 @@ def annotate_session(
                     global_idx=idx,
                     scene_label=scene_label,
                 )
-                # Derive camera panel height from the rendered frame itself so
-                # mouse-hit testing always matches the displayed layout.
-                state.cam_h = max(1, frame.shape[0] - STATUS_HEIGHT - map_height)
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
 
                 if state.dirty:
-                    save_points(gt_data, idx, state.points, gt_path)
+                    save_points(gt_data, idx, state.points, gt_path, deleted=state.deleted)
+                    state.deleted.clear()
                     state.dirty = False
 
                 redraw = False
@@ -554,18 +588,22 @@ def annotate_session(
                     next_idx = idx + 1
                     next_entry = gt_data[next_idx]
                     next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
-                    # Carry current points forward to next frame to speed up labeling.
-                    state.points = _filter_points_in_sat_view(
-                        points=state.points,
-                        center_lat=next_lat0,
-                        center_lon=next_lon0,
-                        zoom=state.zoom,
-                        width=width,
-                        sat_h=map_height,
-                    )
+                    existing = load_points(next_idx)
+                    if existing:
+                        # Next frame already has annotations; respect them.
+                        state.points = existing
+                    else:
+                        # Carry current points forward to speed up labeling.
+                        state.points = _filter_points_in_sat_view(
+                            points=state.points,
+                            center_lat=next_lat0,
+                            center_lon=next_lon0,
+                            zoom=state.zoom,
+                            width=width,
+                            sat_h=map_height,
+                        )
+                        save_points(gt_data, next_idx, state.points, gt_path)
                     idx = next_idx
-                    # Persist the carried+filtered points for the next frame.
-                    save_points(gt_data, idx, state.points, gt_path)
                     state.drag_idx = None
                     state.dirty = False
                     redraw = True
