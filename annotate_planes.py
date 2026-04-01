@@ -11,6 +11,7 @@ Controls:
   Left-click          (satellite)  Add green annotation point
   Shift + Left-click  (satellite)  Drag nearest point to new position
   Ctrl + Left-click   (satellite)  Delete nearest point
+  Right-click         (satellite)  Delete nearest point (macOS-friendly)
   - / +                             Zoom out / in satellite map
   n / Right-arrow                  Next entry (auto-saves)
   p / Left-arrow                   Previous entry (auto-saves)
@@ -188,17 +189,15 @@ def project_to_camera(
 ) -> Optional[Tuple[int, int]]:
     """Project a lat/lon ground point onto the camera image plane.
 
-    Uses the ENU → vehicle (yaw rotation) → L2C transform chain.
-    Yaw convention: degrees, CCW-positive from East (nav_fusion convention).
+    Uses the ENU → vehicle (RPY, degrees) → L2C transform chain.
+    Vehicle/lidar frame is Left-Forward-Down.
     Returns pixel (u, v) or None if point is behind the camera.
     """
     pose = entry["pose"]
     lat0, lon0 = pose[0], pose[1]
-    roll_deg, pitch_deg, yaw_deg = pose[3], pose[4], pose[5]  # degrees
-    roll = math.radians(roll_deg)
-    pitch = math.radians(pitch_deg)
-    yaw = math.radians(yaw_deg)
-    print(f"  [pose] roll={roll_deg:.2f}°  pitch={pitch_deg:.2f}°  yaw={yaw_deg:.2f}°")
+    roll = math.radians(pose[3])
+    pitch = math.radians(pose[4])
+    yaw = math.radians(pose[5])
 
     enu = _latlon_to_enu(lat, lon, lat0, lon0)
 
@@ -220,29 +219,13 @@ def project_to_camera(
 
     L2C = np.array(entry["extrinsics"][0])  # 4×4 lidar→camera
     cam_pt = L2C @ veh_pt
-    cam_pt_inv = np.linalg.inv(L2C) @ veh_pt  # test: what if it's actually C2L?
-
-    print(f"  [proj] latlon=({lat:.6f}, {lon:.6f})")
-    print(f"         enu={enu[:3]}")
-    print(f"         veh={veh_pt[:3]}")
-    print(f"         cam(L2C)={cam_pt[:3]}")
-    print(f"         cam(inv)={cam_pt_inv[:3]}")
-    print(f"         L2C rotation:\n{L2C[:3, :3]}")
-    print(f"         L2C translation: {L2C[:3, 3]}")
 
     if cam_pt[2] <= 0.0:
-        print(f"  [proj] BEHIND CAMERA with L2C (cam_z={cam_pt[2]:.3f})")
-        if cam_pt_inv[2] > 0.0:
-            K = np.array(entry["intrinsics"][0])
-            u_inv = K[0, 0] * cam_pt_inv[0] / cam_pt_inv[2] + K[0, 2]
-            v_inv = K[1, 1] * cam_pt_inv[1] / cam_pt_inv[2] + K[1, 2]
-            print(f"  [proj] BUT inv(L2C) gives pixel=({int(round(u_inv))}, {int(round(v_inv))})")
         return None  # behind camera
 
     K = np.array(entry["intrinsics"][0])  # 3×3
     u = K[0, 0] * cam_pt[0] / cam_pt[2] + K[0, 2]
     v = K[1, 1] * cam_pt[1] / cam_pt[2] + K[1, 2]
-    print(f"  [proj] → pixel=({int(round(u))}, {int(round(v))})")
     return int(round(u)), int(round(v))
 
 
@@ -287,13 +270,16 @@ def _remove_points_globally(
     for entry in gt_data:
         if "planes_latlon" not in entry:
             continue
-        kept = [
-            p for p in entry["planes_latlon"]
-            if not any(abs(p[0] - d[0]) < tol and abs(p[1] - d[1]) < tol for d in deleted)
+        keep_mask = [
+            not any(abs(p[0] - d[0]) < tol and abs(p[1] - d[1]) < tol for d in deleted)
+            for p in entry["planes_latlon"]
         ]
-        if kept:
-            entry["planes_latlon"] = kept
-        else:
+        entry["planes_latlon"] = [p for p, k in zip(entry["planes_latlon"], keep_mask) if k]
+        if "planes_pixel" in entry:
+            entry["planes_pixel"] = [uv for uv, k in zip(entry["planes_pixel"], keep_mask) if k]
+            if not entry["planes_pixel"]:
+                del entry["planes_pixel"]
+        if not entry["planes_latlon"]:
             del entry["planes_latlon"]
 
 
@@ -303,14 +289,24 @@ def save_points(
     points: List[Tuple[float, float]],
     gt_path: Path,
     deleted: Optional[List[Tuple[float, float]]] = None,
+    points_pixel: Optional[List[Optional[Tuple[int, int]]]] = None,
 ) -> None:
-    """Persist current entry's planes_latlon to gt_meta_plane.json immediately."""
+    """Persist planes_latlon and planes_pixel to gt_meta_plane.json."""
     if deleted:
         _remove_points_globally(gt_data, deleted)
     if points:
         gt_data[idx]["planes_latlon"] = [[lat, lon] for lat, lon in points]
-    elif "planes_latlon" in gt_data[idx]:
-        del gt_data[idx]["planes_latlon"]
+        if points_pixel is not None:
+            gt_data[idx]["planes_pixel"] = [
+                list(uv) if uv is not None else None for uv in points_pixel
+            ]
+        elif "planes_pixel" in gt_data[idx]:
+            del gt_data[idx]["planes_pixel"]
+    else:
+        if "planes_latlon" in gt_data[idx]:
+            del gt_data[idx]["planes_latlon"]
+        if "planes_pixel" in gt_data[idx]:
+            del gt_data[idx]["planes_pixel"]
     plane_path = get_plane_path(gt_path)
     plane_path.write_text(
         json.dumps(gt_data, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -332,6 +328,8 @@ def render_frame(
     total_entries: int,
     global_idx: int,
     scene_label: str,
+    points_pixel: Optional[List[Optional[Tuple[int, int]]]] = None,
+    cam_drag_idx: Optional[int] = None,
 ) -> np.ndarray:
     lat0, lon0 = entry["pose"][0], entry["pose"][1]
     img_rel = entry["images"]
@@ -356,19 +354,31 @@ def render_frame(
     # Project annotation points onto camera image (green circles)
     if entry.get("intrinsics") and entry.get("extrinsics"):
         for i, (plat, plon) in enumerate(points):
-            uv = project_to_camera(plat, plon, entry)
-            if uv is not None:
-                # Scale from original image coords to resized panel coords
-                u_scaled = int(uv[0] * width / cam_w_orig)
-                v_scaled = int(uv[1] * cam_h / cam_h_orig)
-                if 0 <= u_scaled < width and 0 <= v_scaled < cam_h:
-                    color = COLOR_DRAG if i == drag_idx else COLOR_POINT
-                    cv2.circle(cam_panel, (u_scaled, v_scaled), POINT_RADIUS, color, -1)
-                    cv2.putText(
-                        cam_panel, str(i),
-                        (u_scaled + POINT_RADIUS + 2, v_scaled + 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
-                    )
+            # Use manual 2D override if available, otherwise project from lat/lon
+            uv_override = None
+            if points_pixel and i < len(points_pixel):
+                uv_override = points_pixel[i]
+            if uv_override is not None:
+                u, v = uv_override
+            else:
+                uv = project_to_camera(plat, plon, entry)
+                if uv is None:
+                    continue  # behind camera
+                u, v = uv
+            # Scale from original image coords to resized panel coords
+            u_scaled = int(u * width / cam_w_orig)
+            v_scaled = int(v * cam_h / cam_h_orig)
+            # Clamp to image boundaries
+            u_scaled = max(0, min(u_scaled, width - 1))
+            v_scaled = max(0, min(v_scaled, cam_h - 1))
+            is_dragging = (i == cam_drag_idx) or (i == drag_idx)
+            color = COLOR_DRAG if is_dragging else COLOR_POINT
+            cv2.circle(cam_panel, (u_scaled, v_scaled), POINT_RADIUS, color, -1)
+            cv2.putText(
+                cam_panel, str(i),
+                (u_scaled + POINT_RADIUS + 2, v_scaled + 5),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+            )
 
     # --- Satellite map panel ---
     sat_bgr = get_satellite_bgr(lat0, lon0, width, map_height, zoom)
@@ -396,7 +406,7 @@ def render_frame(
         f"Zoom: {zoom}  |  "
         f"Points: {len(points)}  |  "
         f"[n]ext  [p]rev  [q]uit  [+]/[-] zoom  |  "
-        f"click=add  shift+click=drag  ctrl+click=del"
+        f"click=add  shift+click=drag  ctrl/right-click=del"
     )
     cv2.putText(
         status_bar, status_text,
@@ -414,8 +424,12 @@ def render_frame(
 class AnnotatorState:
     def __init__(self) -> None:
         self.points: List[Tuple[float, float]] = []
-        self.drag_idx: Optional[int] = None
+        self.points_pixel: List[Optional[Tuple[int, int]]] = []  # manual 2D overrides (orig img coords)
+        self.drag_idx: Optional[int] = None       # satellite panel drag
+        self.cam_drag_idx: Optional[int] = None   # camera panel drag
         self.cam_h: int = 0          # camera panel height (pixels, after resize)
+        self.cam_w_orig: int = 0     # original image width
+        self.cam_h_orig: int = 0     # original image height
         self.sat_h: int = 0          # satellite panel height
         self.width: int = 0
         self.zoom: int = 18
@@ -423,6 +437,7 @@ class AnnotatorState:
         self.center_lon: float = 0.0
         self.dirty: bool = False     # points changed since last save
         self.deleted: List[Tuple[float, float]] = []  # globally deleted points
+        self.entry: Optional[dict] = None  # current entry (for projection in mouse cb)
         
 
 
@@ -439,6 +454,33 @@ def _nearest_point_idx(
             state.zoom, state.width, state.sat_h,
         )
         dist = math.hypot(px - qx, py - qy)
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = i
+    return best_idx
+
+
+def _nearest_point_idx_cam(
+    state: AnnotatorState, px: int, py: int
+) -> Optional[int]:
+    """Return index of the nearest annotation point on camera panel within DRAG_RADIUS."""
+    if not (state.entry and state.entry.get("intrinsics") and state.entry.get("extrinsics")):
+        return None
+    best_idx = None
+    best_dist = DRAG_RADIUS
+    for i, (plat, plon) in enumerate(state.points):
+        uv_override = state.points_pixel[i] if i < len(state.points_pixel) else None
+        if uv_override is not None:
+            u, v = uv_override
+        else:
+            uv = project_to_camera(plat, plon, state.entry)
+            if uv is None:
+                continue
+            u, v = uv
+        # Scale to panel coords
+        u_s = int(u * state.width / state.cam_w_orig) if state.cam_w_orig else 0
+        v_s = int(v * state.cam_h / state.cam_h_orig) if state.cam_h_orig else 0
+        dist = math.hypot(px - u_s, py - v_s)
         if dist < best_dist:
             best_dist = dist
             best_idx = i
@@ -467,8 +509,22 @@ def _filter_points_in_sat_view(
 
 
 def make_mouse_callback(state: AnnotatorState):
+    def delete_nearest_sat_point(px: int, py: int) -> None:
+        idx = _nearest_point_idx(state, px, py)
+        if idx is None:
+            return
+        removed = state.points.pop(idx)
+        if idx < len(state.points_pixel):
+            state.points_pixel.pop(idx)
+        state.deleted.append(removed)
+        state.dirty = True
+
     def on_mouse(event, x, y, flags, _param):
-        # Convert window y to satellite-panel-local y
+        # Convert window y to panel-local coordinates
+        cam_top = STATUS_HEIGHT
+        cam_y = y - cam_top
+        in_cam = 0 <= cam_y < state.cam_h
+
         sat_top = STATUS_HEIGHT + state.cam_h
         sat_y = y - sat_top
         in_sat = 0 <= sat_y < state.sat_h
@@ -476,41 +532,67 @@ def make_mouse_callback(state: AnnotatorState):
         shift = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
         ctrl = bool(flags & cv2.EVENT_FLAG_CTRLKEY)
 
-        if event == cv2.EVENT_LBUTTONDOWN and in_sat:
-            if ctrl:
-                # Delete nearest point (propagates to all frames)
-                idx = _nearest_point_idx(state, x, sat_y)
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if in_cam and shift:
+                # Start drag on nearest projected point in camera panel
+                idx = _nearest_point_idx_cam(state, x, cam_y)
                 if idx is not None:
-                    removed = state.points.pop(idx)
-                    state.deleted.append(removed)
+                    state.cam_drag_idx = idx
+            elif in_sat:
+                if ctrl:
+                    # Delete nearest point (propagates to all frames)
+                    delete_nearest_sat_point(x, sat_y)
+                elif shift:
+                    # Start drag on nearest point in satellite panel
+                    idx = _nearest_point_idx(state, x, sat_y)
+                    if idx is not None:
+                        state.drag_idx = idx
+                else:
+                    # Add new point
+                    lat, lon = pixel_to_latlon(
+                        x, sat_y,
+                        state.center_lat, state.center_lon,
+                        state.zoom, state.width, state.sat_h,
+                    )
+                    state.points.append((lat, lon))
+                    uv = project_to_camera(lat, lon, state.entry) if state.entry else None
+                    state.points_pixel.append(uv)
                     state.dirty = True
-            elif shift:
-                # Start drag on nearest point
-                idx = _nearest_point_idx(state, x, sat_y)
-                if idx is not None:
-                    state.drag_idx = idx
-            else:
-                # Add new point immediately on click.
+
+        elif event == cv2.EVENT_RBUTTONDOWN and in_sat:
+            # On macOS, Ctrl+Left-click often arrives as right-click.
+            delete_nearest_sat_point(x, sat_y)
+
+        elif event == cv2.EVENT_MOUSEMOVE:
+            if state.drag_idx is not None and in_sat:
                 lat, lon = pixel_to_latlon(
                     x, sat_y,
                     state.center_lat, state.center_lon,
                     state.zoom, state.width, state.sat_h,
                 )
-                state.points.append((lat, lon))
+                state.points[state.drag_idx] = (lat, lon)
+                # Recompute projection for the moved point
+                uv = project_to_camera(lat, lon, state.entry) if state.entry else None
+                if state.drag_idx < len(state.points_pixel):
+                    state.points_pixel[state.drag_idx] = uv
                 state.dirty = True
+            elif state.cam_drag_idx is not None:
+                # Convert panel coords to original image coords
+                if state.cam_w_orig and state.cam_h_orig:
+                    cam_y_local = max(0, min(cam_y, state.cam_h - 1))
+                    cam_x_local = max(0, min(x, state.width - 1))
+                    u_orig = int(cam_x_local * state.cam_w_orig / state.width)
+                    v_orig = int(cam_y_local * state.cam_h_orig / state.cam_h)
+                    while len(state.points_pixel) < len(state.points):
+                        state.points_pixel.append(None)
+                    state.points_pixel[state.cam_drag_idx] = (u_orig, v_orig)
+                    state.dirty = True
 
-        elif event == cv2.EVENT_MOUSEMOVE and state.drag_idx is not None and in_sat:
-            lat, lon = pixel_to_latlon(
-                x, sat_y,
-                state.center_lat, state.center_lon,
-                state.zoom, state.width, state.sat_h,
-            )
-            state.points[state.drag_idx] = (lat, lon)
-            state.dirty = True
-
-        elif event == cv2.EVENT_LBUTTONUP and state.drag_idx is not None:
-            state.drag_idx = None
-            # dirty flag already set during move; save will happen on next render tick
+        elif event == cv2.EVENT_LBUTTONUP:
+            if state.drag_idx is not None:
+                state.drag_idx = None
+            if state.cam_drag_idx is not None:
+                state.cam_drag_idx = None
 
     return on_mouse
 
@@ -557,28 +639,45 @@ def annotate_session(
         raw = gt_data[i].get("planes_latlon", [])
         return [(p[0], p[1]) for p in raw]
 
+    def load_points_pixel(i: int) -> List[Optional[Tuple[int, int]]]:
+        raw = gt_data[i].get("planes_pixel", [])
+        n_pts = len(gt_data[i].get("planes_latlon", []))
+        result: List[Optional[Tuple[int, int]]] = []
+        for j in range(n_pts):
+            if j < len(raw) and raw[j] is not None:
+                result.append((int(raw[j][0]), int(raw[j][1])))
+            else:
+                result.append(None)
+        return result
+
     state.points = load_points(idx)
+    state.points_pixel = load_points_pixel(idx)
 
     cv2.setMouseCallback(win_name, make_mouse_callback(state))
 
     try:
         while True:
             entry = gt_data[idx]
+            state.entry = entry
             lat0, lon0 = entry["pose"][0], entry["pose"][1]
             state.center_lat = lat0
             state.center_lon = lon0
 
             if redraw or state.dirty:
                 # Compute cam_h from actual image for coordinate mapping
+                # Reset to safe defaults first so values never stay stale
+                # across frames when an image is missing/read-failed.
+                state.cam_h = int(width * 9 / 16)
+                state.cam_w_orig = width
+                state.cam_h_orig = state.cam_h
                 img_path = samples_root / entry["images"]
                 if img_path.exists():
                     tmp = cv2.imread(str(img_path))
                     if tmp is not None:
                         h_orig, w_orig = tmp.shape[:2]
                         state.cam_h = int(h_orig * width / w_orig)
-                # fallback if image missing
-                if state.cam_h == 0:
-                    state.cam_h = int(width * 9 / 16)
+                        state.cam_w_orig = w_orig
+                        state.cam_h_orig = h_orig
 
                 frame = render_frame(
                     entry=entry,
@@ -591,12 +690,15 @@ def annotate_session(
                     total_entries=n,
                     global_idx=idx,
                     scene_label=scene_label,
+                    points_pixel=state.points_pixel,
+                    cam_drag_idx=state.cam_drag_idx,
                 )
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
 
                 if state.dirty:
-                    save_points(gt_data, idx, state.points, gt_path, deleted=state.deleted)
+                    save_points(gt_data, idx, state.points, gt_path,
+                                deleted=state.deleted, points_pixel=state.points_pixel)
                     state.deleted.clear()
                     state.dirty = False
 
@@ -605,7 +707,7 @@ def annotate_session(
             key = cv2.waitKeyEx(30)
 
             if _key_matches(key, KEY_NEXT):  # n or Right-arrow
-                save_points(gt_data, idx, state.points, gt_path)
+                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
                 if idx < n - 1:
                     next_idx = idx + 1
                     next_entry = gt_data[next_idx]
@@ -614,28 +716,40 @@ def annotate_session(
                     if existing:
                         # Next frame already has annotations; respect them.
                         state.points = existing
+                        state.points_pixel = load_points_pixel(next_idx)
                     else:
                         # Carry current points forward to speed up labeling.
+                        old_points = state.points
                         state.points = _filter_points_in_sat_view(
-                            points=state.points,
+                            points=old_points,
                             center_lat=next_lat0,
                             center_lon=next_lon0,
                             zoom=state.zoom,
                             width=width,
                             sat_h=map_height,
                         )
-                        save_points(gt_data, next_idx, state.points, gt_path)
+                        # Reset pixel coords for new frame (will be recomputed via projection)
+                        kept_set = set((p[0], p[1]) for p in state.points)
+                        state.points_pixel = [
+                            None for p in old_points
+                            if (p[0], p[1]) in kept_set
+                        ]
+                        save_points(gt_data, next_idx, state.points, gt_path,
+                                    points_pixel=state.points_pixel)
                     idx = next_idx
                     state.drag_idx = None
+                    state.cam_drag_idx = None
                     state.dirty = False
                     redraw = True
 
             elif _key_matches(key, KEY_PREV):  # p or Left-arrow
-                save_points(gt_data, idx, state.points, gt_path)
+                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
                 if idx > 0:
                     idx -= 1
                     state.points = load_points(idx)
+                    state.points_pixel = load_points_pixel(idx)
                     state.drag_idx = None
+                    state.cam_drag_idx = None
                     state.dirty = False
                     redraw = True
 
@@ -650,12 +764,12 @@ def annotate_session(
                     redraw = True
 
             elif _key_matches(key, KEY_QUIT):  # q or Esc
-                save_points(gt_data, idx, state.points, gt_path)
+                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
                 should_exit = True
                 break
 
             # Redraw whenever drag is active (smooth drag)
-            if state.drag_idx is not None:
+            if state.drag_idx is not None or state.cam_drag_idx is not None:
                 redraw = True
     finally:
         cv2.destroyWindow(win_name)
