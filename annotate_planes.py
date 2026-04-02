@@ -15,12 +15,14 @@ Controls:
   - / +                             Zoom out / in satellite map
   n / Right-arrow                  Next entry (auto-saves)
   p / Left-arrow                   Previous entry (auto-saves)
+  ]                                Next scene/folder (auto-saves)
   q / Esc                          Quit (auto-saves)
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -49,7 +51,10 @@ EARTH_R = 6_371_000.0
 COLOR_EGO = (0, 0, 220)       # red (BGR)
 COLOR_POINT = (0, 200, 0)     # green (BGR)
 COLOR_DRAG = (0, 255, 255)    # yellow highlight while dragging
+COLOR_EGO_OUTLINE = (240, 240, 240)
 POINT_RADIUS = 8
+EGO_RADIUS = 7
+EGO_HEADING_LENGTH_M = 8.0
 DRAG_RADIUS = 15              # pixels to detect nearest point for drag/delete
 STATUS_HEIGHT = 28
 STATUS_BG = (40, 40, 40)
@@ -62,6 +67,7 @@ DISPLAY_SCALE = 1.5
 KEY_NEXT = {ord("n"), ord("N"), 83, 2555904, 65363, 63235}
 KEY_PREV = {ord("p"), ord("P"), 81, 2424832, 65361, 63234}
 KEY_QUIT = {ord("q"), ord("Q"), 27}
+KEY_NEXT_SCENE = {ord("]"), ord("}"), 93, 125, 65366, 63277}
 KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
 KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
 ZOOM_MIN = 3
@@ -176,6 +182,21 @@ def latlon_to_pixel(
     return int(wx - cx + width / 2), int(wy - cy + height / 2)
 
 
+def _enu_offset_to_latlon(
+    east_m: float,
+    north_m: float,
+    lat0: float,
+    lon0: float,
+) -> LatLon:
+    lat = lat0 + math.degrees(north_m / EARTH_R)
+    cos_lat0 = math.cos(math.radians(lat0))
+    if abs(cos_lat0) < 1e-9:
+        lon = lon0
+    else:
+        lon = lon0 + math.degrees(east_m / (EARTH_R * cos_lat0))
+    return lat, lon
+
+
 # ---------------------------------------------------------------------------
 # 3-D projection: lat/lon → camera pixel
 # ---------------------------------------------------------------------------
@@ -195,7 +216,9 @@ def project_to_camera(
     """Project a lat/lon ground point onto the camera image plane.
 
     Uses the ENU → vehicle (RPY, degrees) → L2C transform chain.
-    Vehicle/lidar frame is Left-Forward-Down.
+    Nav pose frame is FLU (x=forward, y=left, z=up).
+    L2C calibration expects LFD (x=left, y=forward, z=down), so we convert
+    FLU → LFD before projection.
     Returns pixel (u, v) or None if point is behind the camera.
     """
     pose = entry["pose"]
@@ -206,7 +229,8 @@ def project_to_camera(
 
     enu = _latlon_to_enu(lat, lon, lat0, lon0)
 
-    # ENU → vehicle frame: pose RPY encodes R_enu2veh directly.
+    # Nav RPY is interpreted as vehicle(FLU) orientation in ENU.
+    # Build R_veh2enu and invert to get ENU → vehicle.
     cr, sr = math.cos(roll), math.sin(roll)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cy, sy = math.cos(yaw), math.sin(yaw)
@@ -214,16 +238,21 @@ def project_to_camera(
     Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
     Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
     Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
-    R_enu2veh_3x3 = Rx @ Ry @ Rz
+    R_veh2enu_3x3 = Rz @ Ry @ Rx
+    R_enu2veh_3x3 = R_veh2enu_3x3.T
 
-    # Lidar/vehicle frame is Left-Forward-Down: negate X to match convention.
     R_enu2veh = np.eye(4)
     R_enu2veh[:3, :3] = R_enu2veh_3x3
-    veh_pt = R_enu2veh @ enu
-    veh_pt[0] = -veh_pt[0]
+    veh_pt_flu = R_enu2veh @ enu
+
+    # l2c_extrinsic is calibrated in LFD (left, forward, down).
+    veh_pt_lfd = np.array(
+        [veh_pt_flu[1], veh_pt_flu[0], -veh_pt_flu[2], 1.0],
+        dtype=float,
+    )
 
     L2C = np.array(entry["extrinsics"][0])  # 4×4 lidar→camera
-    cam_pt = L2C @ veh_pt
+    cam_pt = L2C @ veh_pt_lfd
 
     if cam_pt[2] <= 0.0:
         return None  # behind camera
@@ -232,6 +261,25 @@ def project_to_camera(
     u = K[0, 0] * cam_pt[0] / cam_pt[2] + K[0, 2]
     v = K[1, 1] * cam_pt[1] / cam_pt[2] + K[1, 2]
     return int(round(u)), int(round(v))
+
+
+def _vehicle_forward_latlon(entry: dict, distance_m: float) -> Optional[LatLon]:
+    pose = entry.get("pose")
+    if not isinstance(pose, list) or len(pose) < 6:
+        return None
+
+    lat0, lon0 = float(pose[0]), float(pose[1])
+    yaw = math.radians(float(pose[5]))
+    # Nav pose uses vehicle FLU axes (x=forward, y=left, z=up), so yaw follows
+    # the vehicle +x axis in ENU: 0 deg=east, 90 deg=north.
+    east_m = math.cos(yaw) * distance_m
+    north_m = math.sin(yaw) * distance_m
+    return _enu_offset_to_latlon(
+        east_m=east_m,
+        north_m=north_m,
+        lat0=lat0,
+        lon0=lon0,
+    )
 
 
 def _clamp_int_to_size(value: int, size: int) -> int:
@@ -341,6 +389,23 @@ def load_gt_data(gt_path: Path) -> List[dict]:
     plane_path = get_plane_path(gt_path)
     load_from = plane_path if plane_path.exists() else gt_path
     return json.loads(load_from.read_text(encoding="utf-8"))
+
+
+def _entry_timestamp_utc_text(entry: dict) -> str:
+    img_rel = entry.get("images")
+    if not img_rel:
+        return "UTC: unavailable"
+    try:
+        timestamp_ns = int(Path(str(img_rel)).stem)
+    except ValueError:
+        return f"UTC: unavailable (image={img_rel})"
+
+    seconds, ns = divmod(timestamp_ns, 1_000_000_000)
+    dt_utc = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return (
+        f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')}"
+        f".{ns:09d}  ({timestamp_ns})"
+    )
 
 
 def _latlon_equal(a: LatLon, b: LatLon, tol: float = POINT_MATCH_TOL) -> bool:
@@ -831,9 +896,17 @@ def render_frame(
     # --- Satellite map panel ---
     sat_bgr = get_satellite_bgr(lat0, lon0, width, map_height, zoom)
 
-    # Draw ego position (red dot at center)
+    # Draw ego position (red dot at center) with a forward-direction bar.
     ego_px = latlon_to_pixel(lat0, lon0, lat0, lon0, zoom, width, map_height)
-    cv2.circle(sat_bgr, ego_px, 7, COLOR_EGO, -1)
+    ego_forward = _vehicle_forward_latlon(entry, EGO_HEADING_LENGTH_M)
+    if ego_forward is not None:
+        head_px = latlon_to_pixel(
+            ego_forward[0], ego_forward[1], lat0, lon0, zoom, width, map_height
+        )
+        cv2.line(sat_bgr, ego_px, head_px, COLOR_EGO_OUTLINE, 5, cv2.LINE_AA)
+        cv2.line(sat_bgr, ego_px, head_px, COLOR_EGO, 3, cv2.LINE_AA)
+    cv2.circle(sat_bgr, ego_px, EGO_RADIUS + 2, COLOR_EGO_OUTLINE, -1)
+    cv2.circle(sat_bgr, ego_px, EGO_RADIUS, COLOR_EGO, -1)
 
     # Draw annotation points (green)
     for i, (plat, plon) in enumerate(points):
@@ -854,7 +927,7 @@ def render_frame(
         f"Entry: {global_idx + 1}/{total_entries}  |  "
         f"Zoom: {zoom}  |  "
         f"Points: {len(points)}  |  "
-        f"[n]ext  [p]rev  [q]uit  [+]/[-] zoom  |  "
+        f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom  |  "
         f"click=add  shift+click=drag  ctrl/right-click=del"
     )
     cv2.putText(
@@ -1185,6 +1258,7 @@ def annotate_session(
     idx = 0
     redraw = True
     should_exit = False
+    last_reported_idx: Optional[int] = None
 
     # Load existing points for first entry
     def load_points(i: int) -> List[Tuple[float, float]]:
@@ -1336,6 +1410,12 @@ def annotate_session(
             entry = gt_data[idx]
             state.entry = entry
             state.current_idx = idx
+            if last_reported_idx != idx:
+                print(
+                    f"  frame {idx + 1}/{n}  |  {_entry_timestamp_utc_text(entry)}",
+                    flush=True,
+                )
+                last_reported_idx = idx
             lat0, lon0 = entry["pose"][0], entry["pose"][1]
             state.center_lat = lat0
             state.center_lon = lon0
@@ -1473,6 +1553,10 @@ def annotate_session(
                     state.cam_drag_idx = None
                     state.dirty = False
                     redraw = True
+                else:
+                    # On the last frame, finish this session and continue with
+                    # the next gt_meta.json in main().
+                    break
 
             elif _key_matches(key, KEY_PREV):  # p or Left-arrow
                 persist_current_entry(idx)
@@ -1513,6 +1597,10 @@ def annotate_session(
                 if state.zoom < ZOOM_MAX:
                     state.zoom += 1
                     redraw = True
+
+            elif _key_matches(key, KEY_NEXT_SCENE):  # ] : next scene/folder
+                persist_current_entry(idx)
+                break
 
             elif _key_matches(key, KEY_QUIT):  # q or Esc
                 persist_current_entry(idx)
