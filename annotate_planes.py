@@ -28,7 +28,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -66,6 +66,11 @@ KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
 KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
 ZOOM_MIN = 3
 ZOOM_MAX = 20
+POINT_MATCH_TOL = 1e-9
+
+PlaneId = int
+LatLon = Tuple[float, float]
+BlockIntervals = Dict[PlaneId, List[List[Optional[int]]]]
 
 
 def _key_matches(key: int, candidates: set[int]) -> bool:
@@ -328,62 +333,427 @@ def get_plane_path(gt_path: Path) -> Path:
     return gt_path.parent / "gt_meta_plane.json"
 
 
+def get_plane_state_path(gt_path: Path) -> Path:
+    return gt_path.parent / "gt_meta_plane_state.json"
+
+
 def load_gt_data(gt_path: Path) -> List[dict]:
     plane_path = get_plane_path(gt_path)
     load_from = plane_path if plane_path.exists() else gt_path
     return json.loads(load_from.read_text(encoding="utf-8"))
 
 
-def _remove_points_globally(
-    gt_data: List[dict],
-    deleted: List[Tuple[float, float]],
-    tol: float = 1e-9,
-) -> None:
-    """Remove deleted points from every entry in gt_data."""
-    for entry in gt_data:
-        if "planes_latlon" not in entry:
+def _latlon_equal(a: LatLon, b: LatLon, tol: float = POINT_MATCH_TOL) -> bool:
+    return abs(a[0] - b[0]) < tol and abs(a[1] - b[1]) < tol
+
+
+def _normalize_interval_list(intervals: List[List[Optional[int]]]) -> List[List[Optional[int]]]:
+    cleaned: List[List[Optional[int]]] = []
+    for interval in intervals:
+        if not isinstance(interval, list) or len(interval) != 2:
             continue
-        keep_mask = [
-            not any(abs(p[0] - d[0]) < tol and abs(p[1] - d[1]) < tol for d in deleted)
-            for p in entry["planes_latlon"]
-        ]
-        entry["planes_latlon"] = [p for p, k in zip(entry["planes_latlon"], keep_mask) if k]
-        if "planes_pixel" in entry:
-            entry["planes_pixel"] = [uv for uv, k in zip(entry["planes_pixel"], keep_mask) if k]
-            if not entry["planes_pixel"]:
-                del entry["planes_pixel"]
-        if not entry["planes_latlon"]:
-            del entry["planes_latlon"]
+        try:
+            start = int(interval[0])
+        except (TypeError, ValueError):
+            continue
+        end_raw = interval[1]
+        end: Optional[int]
+        if end_raw is None:
+            end = None
+        else:
+            try:
+                end = int(end_raw)
+            except (TypeError, ValueError):
+                continue
+        if start < 0:
+            continue
+        if end is not None and end <= start:
+            continue
+        cleaned.append([start, end])
+    cleaned.sort(key=lambda x: x[0])
+    merged: List[List[Optional[int]]] = []
+    for start, end in cleaned:
+        if not merged:
+            merged.append([start, end])
+            continue
+        prev_start, prev_end = merged[-1]
+        prev_end_cmp = float("inf") if prev_end is None else prev_end
+        end_cmp = float("inf") if end is None else end
+        if start <= prev_end_cmp:
+            merged[-1][1] = None if prev_end is None or end is None else int(max(prev_end, end))
+        else:
+            merged.append([start, end])
+    return merged
 
 
-def save_points(
-    gt_data: List[dict],
-    idx: int,
-    points: List[Tuple[float, float]],
-    gt_path: Path,
-    deleted: Optional[List[Tuple[float, float]]] = None,
-    points_pixel: Optional[List[Optional[Tuple[int, int]]]] = None,
+def _is_id_blocked(
+    id_block_intervals: BlockIntervals,
+    plane_id: PlaneId,
+    frame_idx: int,
+) -> bool:
+    for start, end in id_block_intervals.get(plane_id, []):
+        if frame_idx < start:
+            continue
+        if end is None or frame_idx < end:
+            return True
+    return False
+
+
+def _open_block_interval(
+    id_block_intervals: BlockIntervals,
+    plane_id: PlaneId,
+    start_idx: int,
 ) -> None:
-    """Persist planes_latlon and planes_pixel to gt_meta_plane.json."""
-    if deleted:
-        _remove_points_globally(gt_data, deleted)
-    if points:
-        gt_data[idx]["planes_latlon"] = [[lat, lon] for lat, lon in points]
-        if points_pixel is not None:
-            gt_data[idx]["planes_pixel"] = [
-                list(uv) if uv is not None else None for uv in points_pixel
-            ]
-        elif "planes_pixel" in gt_data[idx]:
-            del gt_data[idx]["planes_pixel"]
-    else:
-        if "planes_latlon" in gt_data[idx]:
-            del gt_data[idx]["planes_latlon"]
-        if "planes_pixel" in gt_data[idx]:
-            del gt_data[idx]["planes_pixel"]
+    intervals = id_block_intervals.get(plane_id, [])
+    intervals.append([int(start_idx), None])
+    id_block_intervals[plane_id] = _normalize_interval_list(intervals)
+
+
+def _close_block_interval_at(
+    id_block_intervals: BlockIntervals,
+    plane_id: PlaneId,
+    frame_idx: int,
+) -> bool:
+    intervals = id_block_intervals.get(plane_id, [])
+    changed = False
+    closed: List[List[Optional[int]]] = []
+    target_idx = int(frame_idx)
+    for start, end in intervals:
+        if changed:
+            closed.append([start, end])
+            continue
+        if target_idx < start:
+            closed.append([start, end])
+            continue
+        if end is None:
+            if target_idx > start:
+                closed.append([start, target_idx])
+            changed = True
+            continue
+        if target_idx < end:
+            if target_idx > start:
+                closed.append([start, target_idx])
+            changed = True
+            continue
+        closed.append([start, end])
+    if changed:
+        normalized = _normalize_interval_list(closed)
+        if normalized:
+            id_block_intervals[plane_id] = normalized
+        else:
+            id_block_intervals.pop(plane_id, None)
+    return changed
+
+
+def _normalize_point_ids(
+    raw_ids: Any,
+    expected_len: Optional[int] = None,
+) -> Optional[List[PlaneId]]:
+    if not isinstance(raw_ids, list):
+        return None
+    if expected_len is not None and len(raw_ids) != expected_len:
+        return None
+    result: List[PlaneId] = []
+    seen: Set[PlaneId] = set()
+    for raw_id in raw_ids:
+        try:
+            plane_id = int(raw_id)
+        except (TypeError, ValueError):
+            return None
+        if plane_id <= 0 or plane_id in seen:
+            return None
+        seen.add(plane_id)
+        result.append(plane_id)
+    return result
+
+
+def _max_valid_plane_id(frame_point_ids: List[List[PlaneId]]) -> int:
+    max_id = 0
+    for ids in frame_point_ids:
+        for pid in ids:
+            max_id = max(max_id, int(pid))
+    return max_id
+
+
+def _normalize_latlon_points(raw_points: List[Any]) -> List[LatLon]:
+    points: List[LatLon] = []
+    for p in raw_points:
+        try:
+            points.append((float(p[0]), float(p[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return points
+
+
+def bootstrap_frame_point_ids(
+    gt_data: List[dict],
+    state_frame_point_ids: Optional[Dict[int, List[PlaneId]]] = None,
+    tol: float = POINT_MATCH_TOL,
+) -> Tuple[bool, List[List[PlaneId]], int]:
+    changed = False
+    next_plane_id = 1
+    frame_point_ids: List[List[PlaneId]] = [[] for _ in gt_data]
+    state_frame_point_ids = state_frame_point_ids or {}
+    prev_points: List[Tuple[float, float, int]] = []
+
+    for idx, entry in enumerate(gt_data):
+        if "planes_latlon" not in entry:
+            if "planes_ids" in entry:
+                del entry["planes_ids"]
+                changed = True
+            prev_points = []
+            continue
+
+        points = _normalize_latlon_points(entry.get("planes_latlon", []))
+        normalized_points_json = [[lat, lon] for lat, lon in points]
+        if entry.get("planes_latlon") != normalized_points_json:
+            entry["planes_latlon"] = normalized_points_json
+            changed = True
+
+        point_ids = _normalize_point_ids(
+            state_frame_point_ids.get(idx), expected_len=len(points)
+        )
+        if point_ids is None:
+            point_ids = _normalize_point_ids(
+                entry.get("planes_ids"), expected_len=len(points)
+            )
+
+        if point_ids is None:
+            used_prev: Set[int] = set()
+            point_ids = []
+            for lat, lon in points:
+                matched_id: Optional[int] = None
+                for prev_idx, (plat, plon, prev_id) in enumerate(prev_points):
+                    if prev_idx in used_prev:
+                        continue
+                    if _latlon_equal((lat, lon), (plat, plon), tol):
+                        matched_id = prev_id
+                        used_prev.add(prev_idx)
+                        break
+                if matched_id is None:
+                    matched_id = next_plane_id
+                    next_plane_id += 1
+                point_ids.append(matched_id)
+        frame_point_ids[idx] = point_ids
+        if "planes_ids" in entry:
+            del entry["planes_ids"]
+            changed = True
+        for pid in point_ids:
+            next_plane_id = max(next_plane_id, int(pid) + 1)
+
+        if points and point_ids:
+            prev_points = [(lat, lon, pid) for (lat, lon), pid in zip(points, point_ids)]
+        else:
+            prev_points = []
+
+    next_plane_id = max(next_plane_id, _max_valid_plane_id(frame_point_ids) + 1)
+    return changed, frame_point_ids, next_plane_id
+
+
+def load_plane_state(
+    gt_path: Path,
+) -> Tuple[int, BlockIntervals, Dict[PlaneId, LatLon], Dict[int, List[PlaneId]]]:
+    state_path = get_plane_state_path(gt_path)
+    next_plane_id = 1
+    id_block_intervals: BlockIntervals = {}
+    id_last_latlon: Dict[PlaneId, LatLon] = {}
+    frame_point_ids: Dict[int, List[PlaneId]] = {}
+
+    if not state_path.exists():
+        return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[warn] failed to read state file {state_path}: {exc}")
+        return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+
+    try:
+        next_plane_id = max(1, int(raw.get("next_plane_id", 1)))
+    except (TypeError, ValueError):
+        next_plane_id = 1
+
+    intervals_raw = raw.get("id_block_intervals", {})
+    if isinstance(intervals_raw, dict):
+        for k, v in intervals_raw.items():
+            try:
+                plane_id = int(k)
+            except (TypeError, ValueError):
+                continue
+            if plane_id <= 0 or not isinstance(v, list):
+                continue
+            normalized = _normalize_interval_list(v)
+            if normalized:
+                id_block_intervals[plane_id] = normalized
+
+    last_raw = raw.get("id_last_latlon", {})
+    if isinstance(last_raw, dict):
+        for k, v in last_raw.items():
+            try:
+                plane_id = int(k)
+                lat = float(v[0])
+                lon = float(v[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if plane_id > 0:
+                id_last_latlon[plane_id] = (lat, lon)
+
+    frame_ids_raw = raw.get("frame_point_ids", {})
+    if isinstance(frame_ids_raw, dict):
+        for k, v in frame_ids_raw.items():
+            try:
+                frame_idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            if frame_idx < 0:
+                continue
+            normalized = _normalize_point_ids(v)
+            if normalized is not None:
+                frame_point_ids[frame_idx] = normalized
+
+    return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+
+
+def save_plane_state(
+    gt_path: Path,
+    next_plane_id: int,
+    id_block_intervals: BlockIntervals,
+    id_last_latlon: Dict[PlaneId, LatLon],
+    frame_point_ids: List[List[PlaneId]],
+) -> None:
+    state_path = get_plane_state_path(gt_path)
+    payload = {
+        "next_plane_id": max(1, int(next_plane_id)),
+        "id_block_intervals": {
+            str(pid): _normalize_interval_list(intervals)
+            for pid, intervals in sorted(id_block_intervals.items())
+            if intervals
+        },
+        "id_last_latlon": {
+            str(pid): [lat, lon]
+            for pid, (lat, lon) in sorted(id_last_latlon.items())
+        },
+        "frame_point_ids": {
+            str(i): [int(pid) for pid in ids]
+            for i, ids in enumerate(frame_point_ids)
+            if ids
+        },
+    }
+    state_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def build_id_last_latlon_from_gt(
+    gt_data: List[dict],
+    frame_point_ids: List[List[PlaneId]],
+    base: Optional[Dict[PlaneId, LatLon]] = None,
+) -> Dict[PlaneId, LatLon]:
+    result: Dict[PlaneId, LatLon] = dict(base or {})
+    for entry, point_ids in zip(gt_data, frame_point_ids):
+        points = _normalize_latlon_points(entry.get("planes_latlon", []))
+        if len(point_ids) != len(points):
+            continue
+        for point, plane_id in zip(points, point_ids):
+            result[int(plane_id)] = point
+    return result
+
+
+def _remove_ids_from_index(
+    gt_data: List[dict],
+    frame_point_ids: List[List[PlaneId]],
+    start_idx: int,
+    deleted_ids: List[int],
+) -> None:
+    deleted_set = {int(pid) for pid in deleted_ids}
+    if not deleted_set:
+        return
+    start_idx = max(0, min(int(start_idx), len(gt_data)))
+    while len(frame_point_ids) < len(gt_data):
+        frame_point_ids.append([])
+    for frame_idx in range(start_idx, len(gt_data)):
+        entry = gt_data[frame_idx]
+        if "planes_latlon" not in entry:
+            frame_point_ids[frame_idx] = []
+            entry.pop("planes_ids", None)
+            continue
+        points = _normalize_latlon_points(entry.get("planes_latlon", []))
+        ids = frame_point_ids[frame_idx]
+        if len(ids) != len(points):
+            continue
+        keep_mask = [int(pid) not in deleted_set for pid in ids]
+        kept_points = [p for p, keep in zip(points, keep_mask) if keep]
+        kept_ids = [int(pid) for pid, keep in zip(ids, keep_mask) if keep]
+        if kept_points:
+            entry["planes_latlon"] = [[lat, lon] for lat, lon in kept_points]
+            frame_point_ids[frame_idx] = kept_ids
+            if "planes_pixel" in entry:
+                pixels = entry.get("planes_pixel", [])
+                if isinstance(pixels, list):
+                    entry["planes_pixel"] = [uv for uv, keep in zip(pixels, keep_mask) if keep]
+                else:
+                    del entry["planes_pixel"]
+        else:
+            entry.pop("planes_latlon", None)
+            entry.pop("planes_pixel", None)
+            frame_point_ids[frame_idx] = []
+        entry.pop("planes_ids", None)
+
+
+def _write_gt_data(gt_data: List[dict], gt_path: Path) -> None:
     plane_path = get_plane_path(gt_path)
     plane_path.write_text(
         json.dumps(gt_data, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+
+
+def save_points(
+    gt_data: List[dict],
+    frame_point_ids: List[List[PlaneId]],
+    idx: int,
+    points: List[LatLon],
+    point_ids: List[PlaneId],
+    gt_path: Path,
+    deleted_ids: Optional[List[PlaneId]] = None,
+    delete_start_idx: Optional[int] = None,
+    points_pixel: Optional[List[Optional[Tuple[int, int]]]] = None,
+) -> None:
+    """Persist planes_latlon/planes_pixel to gt_meta_plane.json and IDs to sidecar state."""
+    if len(points) != len(point_ids):
+        raise ValueError("points and point_ids length mismatch")
+    if idx < 0 or idx >= len(gt_data):
+        raise IndexError(f"idx out of range: {idx}")
+    while len(frame_point_ids) < len(gt_data):
+        frame_point_ids.append([])
+
+    if deleted_ids:
+        start_idx = idx if delete_start_idx is None else delete_start_idx
+        _remove_ids_from_index(
+            gt_data=gt_data,
+            frame_point_ids=frame_point_ids,
+            start_idx=start_idx,
+            deleted_ids=[int(pid) for pid in deleted_ids],
+        )
+
+    if points:
+        gt_data[idx]["planes_latlon"] = [[lat, lon] for lat, lon in points]
+        frame_point_ids[idx] = [int(pid) for pid in point_ids]
+        if points_pixel is not None:
+            normalized_pixel: List[Optional[Tuple[int, int]]] = []
+            for i in range(len(points)):
+                uv = points_pixel[i] if i < len(points_pixel) else None
+                normalized_pixel.append(uv)
+            gt_data[idx]["planes_pixel"] = [
+                list(uv) if uv is not None else None for uv in normalized_pixel
+            ]
+        elif "planes_pixel" in gt_data[idx]:
+            del gt_data[idx]["planes_pixel"]
+    else:
+        gt_data[idx].pop("planes_latlon", None)
+        gt_data[idx].pop("planes_pixel", None)
+        frame_point_ids[idx] = []
+    gt_data[idx].pop("planes_ids", None)
+    _write_gt_data(gt_data, gt_path)
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +763,7 @@ def save_points(
 def render_frame(
     entry: dict,
     points: List[Tuple[float, float]],
+    point_ids: Optional[List[PlaneId]],
     samples_root: Path,
     width: int,
     map_height: int,
@@ -449,9 +820,10 @@ def render_frame(
             )
             is_dragging = (i == cam_drag_idx) or (i == drag_idx)
             color = COLOR_DRAG if is_dragging else COLOR_POINT
+            label = str(point_ids[i]) if point_ids and i < len(point_ids) else str(i)
             cv2.circle(cam_panel, (u_scaled, v_scaled), POINT_RADIUS, color, -1)
             cv2.putText(
-                cam_panel, str(i),
+                cam_panel, label,
                 (u_scaled + POINT_RADIUS + 2, v_scaled + 5),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
             )
@@ -467,9 +839,10 @@ def render_frame(
     for i, (plat, plon) in enumerate(points):
         px = latlon_to_pixel(plat, plon, lat0, lon0, zoom, width, map_height)
         color = COLOR_DRAG if i == drag_idx else COLOR_POINT
+        label = str(point_ids[i]) if point_ids and i < len(point_ids) else str(i)
         cv2.circle(sat_bgr, px, POINT_RADIUS, color, -1)
         cv2.putText(
-            sat_bgr, str(i),
+            sat_bgr, label,
             (px[0] + POINT_RADIUS + 2, px[1] + 5),
             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
         )
@@ -499,7 +872,8 @@ def render_frame(
 
 class AnnotatorState:
     def __init__(self) -> None:
-        self.points: List[Tuple[float, float]] = []
+        self.points: List[LatLon] = []
+        self.point_ids: List[PlaneId] = []
         self.points_pixel: List[Optional[Tuple[int, int]]] = []  # manual 2D overrides (orig img coords)
         self.drag_idx: Optional[int] = None       # satellite panel drag
         self.cam_drag_idx: Optional[int] = None   # camera panel drag
@@ -511,8 +885,14 @@ class AnnotatorState:
         self.zoom: int = 18
         self.center_lat: float = 0.0
         self.center_lon: float = 0.0
+        self.current_idx: int = 0
         self.dirty: bool = False     # points changed since last save
-        self.deleted: List[Tuple[float, float]] = []  # globally deleted points
+        self.deleted_ids: List[PlaneId] = []
+        self.frame_point_ids: List[List[PlaneId]] = []
+        self.next_plane_id: int = 1
+        self.id_block_intervals: BlockIntervals = {}
+        self.id_last_latlon: Dict[PlaneId, LatLon] = {}
+        self.sidecar_dirty: bool = False
         self.entry: Optional[dict] = None  # current entry (for projection in mouse cb)
         
 
@@ -571,25 +951,45 @@ def _nearest_point_idx_cam(
     return best_idx
 
 
-def _filter_points_in_sat_view(
-    points: List[Tuple[float, float]],
+def _filter_points_with_ids_in_sat_view(
+    points: List[LatLon],
+    point_ids: List[PlaneId],
     center_lat: float,
     center_lon: float,
     zoom: int,
     width: int,
     sat_h: int,
-) -> List[Tuple[float, float]]:
-    """Keep only points that fall within current satellite panel bounds."""
-    kept: List[Tuple[float, float]] = []
-    for lat, lon in points:
+) -> List[Tuple[LatLon, PlaneId]]:
+    kept: List[Tuple[LatLon, PlaneId]] = []
+    for (lat, lon), plane_id in zip(points, point_ids):
         px, py = latlon_to_pixel(
             lat, lon,
             center_lat, center_lon,
             zoom, width, sat_h,
         )
         if 0 <= px < width and 0 <= py < sat_h:
-            kept.append((lat, lon))
+            kept.append(((lat, lon), plane_id))
     return kept
+
+
+def _find_reusable_plane_id(
+    id_last_latlon: Dict[PlaneId, LatLon],
+    id_block_intervals: BlockIntervals,
+    frame_idx: int,
+    lat: float,
+    lon: float,
+    tol: float = POINT_MATCH_TOL,
+) -> Optional[PlaneId]:
+    candidates = sorted(id_last_latlon.keys())
+    for plane_id in candidates:
+        last = id_last_latlon.get(plane_id)
+        if last is None:
+            continue
+        if not _is_id_blocked(id_block_intervals, plane_id, frame_idx):
+            continue
+        if _latlon_equal((lat, lon), last, tol):
+            return plane_id
+    return None
 
 
 def make_mouse_callback(state: AnnotatorState):
@@ -598,9 +998,14 @@ def make_mouse_callback(state: AnnotatorState):
         if idx is None:
             return
         removed = state.points.pop(idx)
+        removed_id = state.point_ids.pop(idx)
         if idx < len(state.points_pixel):
             state.points_pixel.pop(idx)
-        state.deleted.append(removed)
+        if removed_id not in state.deleted_ids:
+            state.deleted_ids.append(removed_id)
+        _open_block_interval(state.id_block_intervals, removed_id, state.current_idx)
+        state.id_last_latlon[removed_id] = removed
+        state.sidecar_dirty = True
         state.dirty = True
 
     def on_mouse(event, x, y, flags, _param):
@@ -624,7 +1029,7 @@ def make_mouse_callback(state: AnnotatorState):
                     state.cam_drag_idx = idx
             elif in_sat:
                 if ctrl:
-                    # Delete nearest point (propagates to all frames)
+                    # Delete nearest point (propagates to current+future frames)
                     delete_nearest_sat_point(x, sat_y)
                 elif shift:
                     # Start drag on nearest point in satellite panel
@@ -638,7 +1043,23 @@ def make_mouse_callback(state: AnnotatorState):
                         state.center_lat, state.center_lon,
                         state.zoom, state.width, state.sat_h,
                     )
+                    reusable_id = _find_reusable_plane_id(
+                        id_last_latlon=state.id_last_latlon,
+                        id_block_intervals=state.id_block_intervals,
+                        frame_idx=state.current_idx,
+                        lat=lat,
+                        lon=lon,
+                    )
+                    if reusable_id is not None:
+                        _close_block_interval_at(
+                            state.id_block_intervals, reusable_id, state.current_idx
+                        )
+                        plane_id = reusable_id
+                    else:
+                        plane_id = state.next_plane_id
+                        state.next_plane_id += 1
                     state.points.append((lat, lon))
+                    state.point_ids.append(plane_id)
                     uv = (
                         _project_to_camera_clamped(
                             lat, lon, state.entry, state.cam_w_orig, state.cam_h_orig
@@ -646,6 +1067,8 @@ def make_mouse_callback(state: AnnotatorState):
                         if state.entry else None
                     )
                     state.points_pixel.append(uv)
+                    state.id_last_latlon[plane_id] = (lat, lon)
+                    state.sidecar_dirty = True
                     state.dirty = True
 
         elif event == cv2.EVENT_RBUTTONDOWN and in_sat:
@@ -669,6 +1092,10 @@ def make_mouse_callback(state: AnnotatorState):
                 )
                 if state.drag_idx < len(state.points_pixel):
                     state.points_pixel[state.drag_idx] = uv
+                if state.drag_idx < len(state.point_ids):
+                    moved_id = state.point_ids[state.drag_idx]
+                    state.id_last_latlon[moved_id] = (lat, lon)
+                    state.sidecar_dirty = True
                 state.dirty = True
             elif state.cam_drag_idx is not None:
                 # Convert panel coords to original image coords
@@ -709,6 +1136,31 @@ def annotate_session(
     _tile_cache.clear()
 
     gt_data = load_gt_data(gt_path)
+    loaded_next_id, id_block_intervals, loaded_id_last_latlon, stored_frame_point_ids = (
+        load_plane_state(gt_path)
+    )
+    ids_changed, frame_point_ids, boot_next_id = bootstrap_frame_point_ids(
+        gt_data, state_frame_point_ids=stored_frame_point_ids
+    )
+    id_last_latlon = build_id_last_latlon_from_gt(
+        gt_data, frame_point_ids, base=loaded_id_last_latlon
+    )
+    next_plane_id = max(
+        boot_next_id,
+        loaded_next_id,
+        _max_valid_plane_id(frame_point_ids) + 1,
+    )
+
+    if ids_changed:
+        _write_gt_data(gt_data, gt_path)
+    save_plane_state(
+        gt_path=gt_path,
+        next_plane_id=next_plane_id,
+        id_block_intervals=id_block_intervals,
+        id_last_latlon=id_last_latlon,
+        frame_point_ids=frame_point_ids,
+    )
+
     n = len(gt_data)
     if n == 0:
         print(f"[warn] empty gt file: {gt_path}")
@@ -725,6 +1177,10 @@ def annotate_session(
     state.width = width
     state.sat_h = map_height
     state.zoom = zoom
+    state.next_plane_id = next_plane_id
+    state.id_block_intervals = id_block_intervals
+    state.id_last_latlon = id_last_latlon
+    state.frame_point_ids = frame_point_ids
 
     idx = 0
     redraw = True
@@ -734,6 +1190,16 @@ def annotate_session(
     def load_points(i: int) -> List[Tuple[float, float]]:
         raw = gt_data[i].get("planes_latlon", [])
         return [(p[0], p[1]) for p in raw]
+
+    def persist_sidecar() -> None:
+        save_plane_state(
+            gt_path=gt_path,
+            next_plane_id=state.next_plane_id,
+            id_block_intervals=state.id_block_intervals,
+            id_last_latlon=state.id_last_latlon,
+            frame_point_ids=state.frame_point_ids,
+        )
+        state.sidecar_dirty = False
 
     def load_points_pixel(i: int) -> List[Optional[Tuple[int, int]]]:
         raw = gt_data[i].get("planes_pixel", [])
@@ -746,8 +1212,122 @@ def annotate_session(
                 result.append(None)
         return result
 
+    def load_point_ids(i: int) -> List[PlaneId]:
+        points = load_points(i)
+        while len(state.frame_point_ids) < len(gt_data):
+            state.frame_point_ids.append([])
+        raw = state.frame_point_ids[i] if i < len(state.frame_point_ids) else []
+        normalized = _normalize_point_ids(raw, expected_len=len(points))
+        if normalized is not None:
+            return list(normalized)
+
+        # Repair mismatched ID list using previous frame continuity when possible.
+        repaired: List[PlaneId] = []
+        prev_candidates: List[Tuple[float, float, PlaneId]] = []
+        if i > 0:
+            prev_points = load_points(i - 1)
+            prev_ids = (
+                state.frame_point_ids[i - 1]
+                if i - 1 < len(state.frame_point_ids)
+                else []
+            )
+            if len(prev_points) == len(prev_ids):
+                prev_candidates = [
+                    (plat, plon, pid)
+                    for (plat, plon), pid in zip(prev_points, prev_ids)
+                ]
+
+        used_prev: Set[int] = set()
+        for lat, lon in points:
+            matched_id: Optional[PlaneId] = None
+            for prev_idx, (plat, plon, prev_id) in enumerate(prev_candidates):
+                if prev_idx in used_prev:
+                    continue
+                if _latlon_equal((lat, lon), (plat, plon), POINT_MATCH_TOL):
+                    matched_id = prev_id
+                    used_prev.add(prev_idx)
+                    break
+            if matched_id is None:
+                matched_id = state.next_plane_id
+                state.next_plane_id += 1
+            repaired.append(matched_id)
+            state.id_last_latlon[matched_id] = (lat, lon)
+
+        state.frame_point_ids[i] = repaired
+        state.sidecar_dirty = True
+        return repaired
+
+    def filter_blocked_points(
+        frame_idx: int,
+        points: List[LatLon],
+        point_ids: List[PlaneId],
+        points_pixel: List[Optional[Tuple[int, int]]],
+    ) -> Tuple[List[LatLon], List[PlaneId], List[Optional[Tuple[int, int]]], bool]:
+        filtered_points: List[LatLon] = []
+        filtered_ids: List[PlaneId] = []
+        filtered_pixels: List[Optional[Tuple[int, int]]] = []
+        changed = False
+        for i, (point, plane_id) in enumerate(zip(points, point_ids)):
+            if _is_id_blocked(state.id_block_intervals, plane_id, frame_idx):
+                changed = True
+                continue
+            filtered_points.append(point)
+            filtered_ids.append(plane_id)
+            filtered_pixels.append(points_pixel[i] if i < len(points_pixel) else None)
+        if len(point_ids) != len(points):
+            changed = True
+        return filtered_points, filtered_ids, filtered_pixels, changed
+
+    def persist_entry(
+        entry_idx: int,
+        points: List[LatLon],
+        point_ids: List[PlaneId],
+        points_pixel: List[Optional[Tuple[int, int]]],
+        deleted_ids: Optional[List[PlaneId]] = None,
+        delete_start_idx: Optional[int] = None,
+    ) -> None:
+        save_points(
+            gt_data=gt_data,
+            frame_point_ids=state.frame_point_ids,
+            idx=entry_idx,
+            points=points,
+            point_ids=point_ids,
+            gt_path=gt_path,
+            deleted_ids=deleted_ids,
+            delete_start_idx=delete_start_idx,
+            points_pixel=points_pixel,
+        )
+        persist_sidecar()
+
+    def persist_current_entry(entry_idx: int) -> None:
+        deleted_ids = list(state.deleted_ids) if state.deleted_ids else None
+        persist_entry(
+            entry_idx=entry_idx,
+            points=state.points,
+            point_ids=state.point_ids,
+            points_pixel=state.points_pixel,
+            deleted_ids=deleted_ids,
+            delete_start_idx=entry_idx if deleted_ids else None,
+        )
+        state.deleted_ids.clear()
+
     state.points = load_points(idx)
+    state.point_ids = load_point_ids(idx)
     state.points_pixel = load_points_pixel(idx)
+    state.points, state.point_ids, state.points_pixel, initial_filtered = filter_blocked_points(
+        frame_idx=idx,
+        points=state.points,
+        point_ids=state.point_ids,
+        points_pixel=state.points_pixel,
+    )
+    if initial_filtered:
+        persist_entry(
+            entry_idx=idx,
+            points=state.points,
+            point_ids=state.point_ids,
+            points_pixel=state.points_pixel,
+        )
+    state.current_idx = idx
 
     cv2.setMouseCallback(win_name, make_mouse_callback(state))
 
@@ -755,6 +1335,7 @@ def annotate_session(
         while True:
             entry = gt_data[idx]
             state.entry = entry
+            state.current_idx = idx
             lat0, lon0 = entry["pose"][0], entry["pose"][1]
             state.center_lat = lat0
             state.center_lon = lon0
@@ -787,6 +1368,7 @@ def annotate_session(
                 frame = render_frame(
                     entry=entry,
                     points=state.points,
+                    point_ids=state.point_ids,
                     samples_root=samples_root,
                     width=width,
                     map_height=map_height,
@@ -802,9 +1384,7 @@ def annotate_session(
                 cv2.imshow(win_name, frame)
 
                 if state.dirty:
-                    save_points(gt_data, idx, state.points, gt_path,
-                                deleted=state.deleted, points_pixel=state.points_pixel)
-                    state.deleted.clear()
+                    persist_current_entry(idx)
                     state.dirty = False
 
                 redraw = False
@@ -812,35 +1392,82 @@ def annotate_session(
             key = cv2.waitKeyEx(30)
 
             if _key_matches(key, KEY_NEXT):  # n or Right-arrow
-                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
+                persist_current_entry(idx)
                 if idx < n - 1:
                     next_idx = idx + 1
                     next_entry = gt_data[next_idx]
                     next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
-                    existing = load_points(next_idx)
-                    if existing:
-                        # Next frame already has annotations; respect them.
-                        state.points = existing
-                        state.points_pixel = load_points_pixel(next_idx)
-                    else:
-                        # Carry current points forward to speed up labeling.
-                        old_points = state.points
-                        state.points = _filter_points_in_sat_view(
-                            points=old_points,
-                            center_lat=next_lat0,
-                            center_lon=next_lon0,
-                            zoom=state.zoom,
-                            width=width,
-                            sat_h=map_height,
+                    carried_pairs = _filter_points_with_ids_in_sat_view(
+                        points=state.points,
+                        point_ids=state.point_ids,
+                        center_lat=next_lat0,
+                        center_lon=next_lon0,
+                        zoom=state.zoom,
+                        width=width,
+                        sat_h=map_height,
+                    )
+                    carried_pairs = [
+                        (point, plane_id)
+                        for point, plane_id in carried_pairs
+                        if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
+                    ]
+                    existing_points = load_points(next_idx)
+                    existing_ids = load_point_ids(next_idx)
+                    existing_pixels = load_points_pixel(next_idx)
+                    (
+                        existing_points,
+                        existing_ids,
+                        existing_pixels,
+                        existing_filtered,
+                    ) = filter_blocked_points(
+                        frame_idx=next_idx,
+                        points=existing_points,
+                        point_ids=existing_ids,
+                        points_pixel=existing_pixels,
+                    )
+                    if existing_filtered:
+                        persist_entry(
+                            entry_idx=next_idx,
+                            points=existing_points,
+                            point_ids=existing_ids,
+                            points_pixel=existing_pixels,
                         )
-                        # Reset pixel coords for new frame (will be recomputed via projection)
-                        kept_set = set((p[0], p[1]) for p in state.points)
-                        state.points_pixel = [
-                            None for p in old_points
-                            if (p[0], p[1]) in kept_set
-                        ]
-                        save_points(gt_data, next_idx, state.points, gt_path,
-                                    points_pixel=state.points_pixel)
+
+                    if existing_points:
+                        merged_points = list(existing_points)
+                        merged_ids = list(existing_ids)
+                        merged_points_pixel = list(existing_pixels)
+                        existing_id_set = set(merged_ids)
+                        merged_changed = False
+                        for point, plane_id in carried_pairs:
+                            if plane_id in existing_id_set:
+                                continue
+                            merged_points.append(point)
+                            merged_ids.append(plane_id)
+                            merged_points_pixel.append(None)
+                            existing_id_set.add(plane_id)
+                            merged_changed = True
+                        state.points = merged_points
+                        state.point_ids = merged_ids
+                        state.points_pixel = merged_points_pixel
+                        if merged_changed:
+                            persist_entry(
+                                entry_idx=next_idx,
+                                points=state.points,
+                                point_ids=state.point_ids,
+                                points_pixel=state.points_pixel,
+                            )
+                    else:
+                        state.points = [point for point, _ in carried_pairs]
+                        state.point_ids = [plane_id for _, plane_id in carried_pairs]
+                        # Reset pixel coords for new frame (recomputed via projection)
+                        state.points_pixel = [None] * len(state.points)
+                        persist_entry(
+                            entry_idx=next_idx,
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            points_pixel=state.points_pixel,
+                        )
                     idx = next_idx
                     state.drag_idx = None
                     state.cam_drag_idx = None
@@ -848,11 +1475,30 @@ def annotate_session(
                     redraw = True
 
             elif _key_matches(key, KEY_PREV):  # p or Left-arrow
-                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
+                persist_current_entry(idx)
                 if idx > 0:
                     idx -= 1
                     state.points = load_points(idx)
+                    state.point_ids = load_point_ids(idx)
                     state.points_pixel = load_points_pixel(idx)
+                    (
+                        state.points,
+                        state.point_ids,
+                        state.points_pixel,
+                        prev_filtered,
+                    ) = filter_blocked_points(
+                        frame_idx=idx,
+                        points=state.points,
+                        point_ids=state.point_ids,
+                        points_pixel=state.points_pixel,
+                    )
+                    if prev_filtered:
+                        persist_entry(
+                            entry_idx=idx,
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            points_pixel=state.points_pixel,
+                        )
                     state.drag_idx = None
                     state.cam_drag_idx = None
                     state.dirty = False
@@ -869,7 +1515,7 @@ def annotate_session(
                     redraw = True
 
             elif _key_matches(key, KEY_QUIT):  # q or Esc
-                save_points(gt_data, idx, state.points, gt_path, points_pixel=state.points_pixel)
+                persist_current_entry(idx)
                 should_exit = True
                 break
 
@@ -877,11 +1523,16 @@ def annotate_session(
             if state.drag_idx is not None or state.cam_drag_idx is not None:
                 redraw = True
     finally:
+        if state.dirty:
+            persist_current_entry(idx)
+            state.dirty = False
+        if state.sidecar_dirty:
+            persist_sidecar()
         cv2.destroyWindow(win_name)
         _tile_cache.clear()
 
     plane_path = get_plane_path(gt_path)
-    annotated = sum(1 for e in gt_data if "planes_latlon" in e)
+    annotated = sum(1 for e in gt_data if e.get("planes_latlon"))
     print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
     return should_exit
 

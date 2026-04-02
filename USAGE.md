@@ -19,7 +19,8 @@ data/icn/
 
 data/icn/annos/dcv/{date}/{session}/{camera}/
 ├── gt_meta.json                                  # extract_ego_pose.py 출력
-└── gt_meta_plane.json                            # annotate_planes.py 출력 (planes_latlon 포함)
+├── gt_meta_plane.json                            # annotate_planes.py 출력 (planes_latlon, planes_pixel)
+└── gt_meta_plane_state.json                      # annotate_planes.py 상태(sidecar: plane id 관리)
 ```
 
 ---
@@ -188,6 +189,7 @@ python visualize_ego_pose.py \
 
 인터랙티브 GUI로 위성사진에서 마우스 클릭으로 `planes_latlon` 좌표를 어노테이션.
 결과는 `gt_meta_plane.json`에 저장되며 **원본 `gt_meta.json`은 변경되지 않음**.
+삭제 전파/복원 방지 상태는 `gt_meta_plane_state.json`에 저장됨.
 
 ```bash
 # 단일 파일 (카메라별로 실행)
@@ -245,6 +247,7 @@ python annotate_planes.py \
 ### 저장 동작
 
 - 클릭·드래그·삭제 즉시 `gt_meta_plane.json`에 저장
+- ID 상태(`next_plane_id`, 삭제 block interval, frame별 point id 매핑, 마지막 좌표)는 `gt_meta_plane_state.json`에 저장
 - 이미 `gt_meta_plane.json`이 존재하면 해당 파일에서 기존 어노테이션 불러옴
 - `gt_meta.json`은 절대 수정되지 않음
 
@@ -259,6 +262,25 @@ python annotate_planes.py \
     [37.4615, 126.4403],
     [37.4618, 126.4407]
   ]
+}
+```
+
+`gt_meta_plane_state.json` 예시:
+```json
+{
+  "next_plane_id": 123,
+  "id_block_intervals": {
+    "102": [[35, null]],
+    "118": [[20, 24]]
+  },
+  "id_last_latlon": {
+    "102": [37.4618, 126.4407],
+    "118": [37.4621, 126.4412]
+  },
+  "frame_point_ids": {
+    "120": [101, 102],
+    "121": [101]
+  }
 }
 ```
 
