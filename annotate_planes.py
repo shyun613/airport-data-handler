@@ -229,6 +229,79 @@ def project_to_camera(
     return int(round(u)), int(round(v))
 
 
+def _clamp_int_to_size(value: int, size: int) -> int:
+    if size <= 0:
+        return 0
+    return max(0, min(int(value), size - 1))
+
+
+def _clamp_uv_to_image(
+    uv: Tuple[int, int],
+    img_w: int,
+    img_h: int,
+) -> Tuple[int, int]:
+    return (
+        _clamp_int_to_size(uv[0], img_w),
+        _clamp_int_to_size(uv[1], img_h),
+    )
+
+
+def _project_to_camera_clamped(
+    lat: float,
+    lon: float,
+    entry: dict,
+    img_w: int,
+    img_h: int,
+) -> Optional[Tuple[int, int]]:
+    uv = project_to_camera(lat, lon, entry)
+    if uv is None:
+        return None
+    return _clamp_uv_to_image(uv, img_w, img_h)
+
+
+def _image_uv_to_panel_px(
+    uv: Tuple[int, int],
+    img_w: int,
+    img_h: int,
+    panel_w: int,
+    panel_h: int,
+) -> Tuple[int, int]:
+    if panel_w <= 0 or panel_h <= 0:
+        return 0, 0
+    if img_w <= 0 or img_h <= 0:
+        return _clamp_int_to_size(0, panel_w), _clamp_int_to_size(0, panel_h)
+
+    u_img, v_img = _clamp_uv_to_image(uv, img_w, img_h)
+    u_scaled = int(u_img * panel_w / img_w)
+    v_scaled = int(v_img * panel_h / img_h)
+    return (
+        _clamp_int_to_size(u_scaled, panel_w),
+        _clamp_int_to_size(v_scaled, panel_h),
+    )
+
+
+def _normalize_points_pixel(
+    points: List[Tuple[float, float]],
+    points_pixel: List[Optional[Tuple[int, int]]],
+    img_w: int,
+    img_h: int,
+) -> Tuple[List[Optional[Tuple[int, int]]], bool]:
+    normalized: List[Optional[Tuple[int, int]]] = []
+    for i in range(len(points)):
+        uv = points_pixel[i] if i < len(points_pixel) else None
+        if uv is None:
+            normalized.append(None)
+            continue
+        try:
+            u = int(uv[0])
+            v = int(uv[1])
+        except (TypeError, ValueError, IndexError):
+            normalized.append(None)
+            continue
+        normalized.append(_clamp_uv_to_image((u, v), img_w, img_h))
+    return normalized, normalized != points_pixel
+
+
 # ---------------------------------------------------------------------------
 # Satellite tile cache
 # ---------------------------------------------------------------------------
@@ -355,22 +428,25 @@ def render_frame(
     if entry.get("intrinsics") and entry.get("extrinsics"):
         for i, (plat, plon) in enumerate(points):
             # Use manual 2D override if available, otherwise project from lat/lon
-            uv_override = None
+            uv_img = None
             if points_pixel and i < len(points_pixel):
                 uv_override = points_pixel[i]
-            if uv_override is not None:
-                u, v = uv_override
-            else:
-                uv = project_to_camera(plat, plon, entry)
-                if uv is None:
+                if uv_override is not None:
+                    uv_img = _clamp_uv_to_image(uv_override, cam_w_orig, cam_h_orig)
+            if uv_img is None:
+                uv_img = _project_to_camera_clamped(
+                    plat, plon, entry, cam_w_orig, cam_h_orig
+                )
+                if uv_img is None:
                     continue  # behind camera
-                u, v = uv
             # Scale from original image coords to resized panel coords
-            u_scaled = int(u * width / cam_w_orig)
-            v_scaled = int(v * cam_h / cam_h_orig)
-            # Clamp to image boundaries
-            u_scaled = max(0, min(u_scaled, width - 1))
-            v_scaled = max(0, min(v_scaled, cam_h - 1))
+            u_scaled, v_scaled = _image_uv_to_panel_px(
+                uv=uv_img,
+                img_w=cam_w_orig,
+                img_h=cam_h_orig,
+                panel_w=width,
+                panel_h=cam_h,
+            )
             is_dragging = (i == cam_drag_idx) or (i == drag_idx)
             color = COLOR_DRAG if is_dragging else COLOR_POINT
             cv2.circle(cam_panel, (u_scaled, v_scaled), POINT_RADIUS, color, -1)
@@ -469,17 +545,25 @@ def _nearest_point_idx_cam(
     best_idx = None
     best_dist = DRAG_RADIUS
     for i, (plat, plon) in enumerate(state.points):
-        uv_override = state.points_pixel[i] if i < len(state.points_pixel) else None
-        if uv_override is not None:
-            u, v = uv_override
-        else:
-            uv = project_to_camera(plat, plon, state.entry)
-            if uv is None:
+        uv_img = None
+        if i < len(state.points_pixel):
+            uv_override = state.points_pixel[i]
+            if uv_override is not None:
+                uv_img = _clamp_uv_to_image(uv_override, state.cam_w_orig, state.cam_h_orig)
+        if uv_img is None:
+            uv_img = _project_to_camera_clamped(
+                plat, plon, state.entry, state.cam_w_orig, state.cam_h_orig
+            )
+            if uv_img is None:
                 continue
-            u, v = uv
         # Scale to panel coords
-        u_s = int(u * state.width / state.cam_w_orig) if state.cam_w_orig else 0
-        v_s = int(v * state.cam_h / state.cam_h_orig) if state.cam_h_orig else 0
+        u_s, v_s = _image_uv_to_panel_px(
+            uv=uv_img,
+            img_w=state.cam_w_orig,
+            img_h=state.cam_h_orig,
+            panel_w=state.width,
+            panel_h=state.cam_h,
+        )
         dist = math.hypot(px - u_s, py - v_s)
         if dist < best_dist:
             best_dist = dist
@@ -555,7 +639,12 @@ def make_mouse_callback(state: AnnotatorState):
                         state.zoom, state.width, state.sat_h,
                     )
                     state.points.append((lat, lon))
-                    uv = project_to_camera(lat, lon, state.entry) if state.entry else None
+                    uv = (
+                        _project_to_camera_clamped(
+                            lat, lon, state.entry, state.cam_w_orig, state.cam_h_orig
+                        )
+                        if state.entry else None
+                    )
                     state.points_pixel.append(uv)
                     state.dirty = True
 
@@ -572,7 +661,12 @@ def make_mouse_callback(state: AnnotatorState):
                 )
                 state.points[state.drag_idx] = (lat, lon)
                 # Recompute projection for the moved point
-                uv = project_to_camera(lat, lon, state.entry) if state.entry else None
+                uv = (
+                    _project_to_camera_clamped(
+                        lat, lon, state.entry, state.cam_w_orig, state.cam_h_orig
+                    )
+                    if state.entry else None
+                )
                 if state.drag_idx < len(state.points_pixel):
                     state.points_pixel[state.drag_idx] = uv
                 state.dirty = True
@@ -585,7 +679,9 @@ def make_mouse_callback(state: AnnotatorState):
                     v_orig = int(cam_y_local * state.cam_h_orig / state.cam_h)
                     while len(state.points_pixel) < len(state.points):
                         state.points_pixel.append(None)
-                    state.points_pixel[state.cam_drag_idx] = (u_orig, v_orig)
+                    state.points_pixel[state.cam_drag_idx] = _clamp_uv_to_image(
+                        (u_orig, v_orig), state.cam_w_orig, state.cam_h_orig
+                    )
                     state.dirty = True
 
         elif event == cv2.EVENT_LBUTTONUP:
@@ -678,6 +774,15 @@ def annotate_session(
                         state.cam_h = int(h_orig * width / w_orig)
                         state.cam_w_orig = w_orig
                         state.cam_h_orig = h_orig
+
+                state.points_pixel, normalized_changed = _normalize_points_pixel(
+                    state.points,
+                    state.points_pixel,
+                    state.cam_w_orig,
+                    state.cam_h_orig,
+                )
+                if normalized_changed:
+                    state.dirty = True
 
                 frame = render_frame(
                     entry=entry,
