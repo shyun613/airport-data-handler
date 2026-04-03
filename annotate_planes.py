@@ -77,6 +77,7 @@ POINT_MATCH_TOL = 1e-9
 PlaneId = int
 LatLon = Tuple[float, float]
 BlockIntervals = Dict[PlaneId, List[List[Optional[int]]]]
+ManualKeyframes = Dict[PlaneId, Set[int]]
 
 
 def _key_matches(key: int, candidates: set[int]) -> bool:
@@ -338,6 +339,7 @@ def _normalize_points_pixel(
     points_pixel: List[Optional[Tuple[int, int]]],
     img_w: int,
     img_h: int,
+    entry: Optional[dict] = None,
 ) -> Tuple[List[Optional[Tuple[int, int]]], bool]:
     normalized: List[Optional[Tuple[int, int]]] = []
     for i in range(len(points)):
@@ -351,7 +353,21 @@ def _normalize_points_pixel(
         except (TypeError, ValueError, IndexError):
             normalized.append(None)
             continue
-        normalized.append(_clamp_uv_to_image((u, v), img_w, img_h))
+        clamped_uv = _clamp_uv_to_image((u, v), img_w, img_h)
+        if entry is not None and entry.get("intrinsics") and entry.get("extrinsics"):
+            auto_uv = _project_to_camera_clamped(
+                points[i][0],
+                points[i][1],
+                entry,
+                img_w,
+                img_h,
+            )
+            # Backward compatibility: old files may contain auto-projection
+            # snapshots in planes_pixel. Treat those as no manual override.
+            if auto_uv is not None and clamped_uv == auto_uv:
+                normalized.append(None)
+                continue
+        normalized.append(clamped_uv)
     return normalized, normalized != points_pixel
 
 
@@ -550,6 +566,110 @@ def _normalize_latlon_points(raw_points: List[Any]) -> List[LatLon]:
     return points
 
 
+def _normalize_manual_keyframes(raw: Any) -> ManualKeyframes:
+    normalized: ManualKeyframes = {}
+    if not isinstance(raw, dict):
+        return normalized
+    for raw_pid, raw_frames in raw.items():
+        try:
+            plane_id = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if plane_id <= 0 or not isinstance(raw_frames, list):
+            continue
+        frames: Set[int] = set()
+        for raw_idx in raw_frames:
+            try:
+                frame_idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            if frame_idx >= 0:
+                frames.add(frame_idx)
+        if frames:
+            normalized[plane_id] = frames
+    return normalized
+
+
+def _serialize_manual_keyframes(id_manual_keyframes: ManualKeyframes) -> Dict[str, List[int]]:
+    return {
+        str(pid): sorted(int(frame_idx) for frame_idx in frames if int(frame_idx) >= 0)
+        for pid, frames in sorted(id_manual_keyframes.items())
+        if frames
+    }
+
+
+def _id_index_in_frame(
+    frame_point_ids: List[List[PlaneId]],
+    frame_idx: int,
+    plane_id: PlaneId,
+) -> Optional[int]:
+    if frame_idx < 0 or frame_idx >= len(frame_point_ids):
+        return None
+    ids = frame_point_ids[frame_idx]
+    for i, pid in enumerate(ids):
+        if int(pid) == int(plane_id):
+            return i
+    return None
+
+
+def _infer_manual_keyframes_from_gt(
+    gt_data: List[dict],
+    frame_point_ids: List[List[PlaneId]],
+    tol: float = POINT_MATCH_TOL,
+) -> ManualKeyframes:
+    inferred: ManualKeyframes = {}
+    last_point_by_id: Dict[PlaneId, LatLon] = {}
+    last_frame_by_id: Dict[PlaneId, int] = {}
+
+    for frame_idx, entry in enumerate(gt_data):
+        points = _normalize_latlon_points(entry.get("planes_latlon", []))
+        ids = frame_point_ids[frame_idx] if frame_idx < len(frame_point_ids) else []
+        if len(points) != len(ids):
+            continue
+        for point, raw_pid in zip(points, ids):
+            plane_id = int(raw_pid)
+            if plane_id <= 0:
+                continue
+            keyframes = inferred.setdefault(plane_id, set())
+            prev_frame = last_frame_by_id.get(plane_id)
+            prev_point = last_point_by_id.get(plane_id)
+            if prev_frame is None:
+                keyframes.add(frame_idx)
+            else:
+                # Start a new segment after a gap or when position changed.
+                if frame_idx != prev_frame + 1 or prev_point is None:
+                    keyframes.add(frame_idx)
+                elif not _latlon_equal(point, prev_point, tol):
+                    keyframes.add(frame_idx)
+            last_frame_by_id[plane_id] = frame_idx
+            last_point_by_id[plane_id] = point
+    return inferred
+
+
+def _prune_manual_keyframes(
+    id_manual_keyframes: ManualKeyframes,
+    frame_point_ids: List[List[PlaneId]],
+) -> bool:
+    changed = False
+    to_delete: List[PlaneId] = []
+    for plane_id, frames in list(id_manual_keyframes.items()):
+        kept = {
+            frame_idx
+            for frame_idx in frames
+            if _id_index_in_frame(frame_point_ids, int(frame_idx), plane_id) is not None
+        }
+        if kept != frames:
+            id_manual_keyframes[plane_id] = kept
+            changed = True
+        if not kept:
+            to_delete.append(plane_id)
+    for plane_id in to_delete:
+        id_manual_keyframes.pop(plane_id, None)
+    if to_delete:
+        changed = True
+    return changed
+
+
 def bootstrap_frame_point_ids(
     gt_data: List[dict],
     state_frame_point_ids: Optional[Dict[int, List[PlaneId]]] = None,
@@ -617,21 +737,40 @@ def bootstrap_frame_point_ids(
 
 def load_plane_state(
     gt_path: Path,
-) -> Tuple[int, BlockIntervals, Dict[PlaneId, LatLon], Dict[int, List[PlaneId]]]:
+) -> Tuple[
+    int,
+    BlockIntervals,
+    Dict[PlaneId, LatLon],
+    Dict[int, List[PlaneId]],
+    ManualKeyframes,
+]:
     state_path = get_plane_state_path(gt_path)
     next_plane_id = 1
     id_block_intervals: BlockIntervals = {}
     id_last_latlon: Dict[PlaneId, LatLon] = {}
     frame_point_ids: Dict[int, List[PlaneId]] = {}
+    id_manual_keyframes: ManualKeyframes = {}
 
     if not state_path.exists():
-        return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+        return (
+            next_plane_id,
+            id_block_intervals,
+            id_last_latlon,
+            frame_point_ids,
+            id_manual_keyframes,
+        )
 
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"[warn] failed to read state file {state_path}: {exc}")
-        return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+        return (
+            next_plane_id,
+            id_block_intervals,
+            id_last_latlon,
+            frame_point_ids,
+            id_manual_keyframes,
+        )
 
     try:
         next_plane_id = max(1, int(raw.get("next_plane_id", 1)))
@@ -676,7 +815,15 @@ def load_plane_state(
             if normalized is not None:
                 frame_point_ids[frame_idx] = normalized
 
-    return next_plane_id, id_block_intervals, id_last_latlon, frame_point_ids
+    id_manual_keyframes = _normalize_manual_keyframes(raw.get("id_manual_keyframes", {}))
+
+    return (
+        next_plane_id,
+        id_block_intervals,
+        id_last_latlon,
+        frame_point_ids,
+        id_manual_keyframes,
+    )
 
 
 def save_plane_state(
@@ -685,6 +832,7 @@ def save_plane_state(
     id_block_intervals: BlockIntervals,
     id_last_latlon: Dict[PlaneId, LatLon],
     frame_point_ids: List[List[PlaneId]],
+    id_manual_keyframes: ManualKeyframes,
 ) -> None:
     state_path = get_plane_state_path(gt_path)
     payload = {
@@ -703,6 +851,7 @@ def save_plane_state(
             for i, ids in enumerate(frame_point_ids)
             if ids
         },
+        "id_manual_keyframes": _serialize_manual_keyframes(id_manual_keyframes),
     }
     state_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -947,7 +1096,7 @@ class AnnotatorState:
     def __init__(self) -> None:
         self.points: List[LatLon] = []
         self.point_ids: List[PlaneId] = []
-        self.points_pixel: List[Optional[Tuple[int, int]]] = []  # manual 2D overrides (orig img coords)
+        self.points_pixel: List[Optional[Tuple[int, int]]] = []  # manual 2D camera overrides (orig img coords)
         self.drag_idx: Optional[int] = None       # satellite panel drag
         self.cam_drag_idx: Optional[int] = None   # camera panel drag
         self.cam_h: int = 0          # camera panel height (pixels, after resize)
@@ -965,9 +1114,13 @@ class AnnotatorState:
         self.next_plane_id: int = 1
         self.id_block_intervals: BlockIntervals = {}
         self.id_last_latlon: Dict[PlaneId, LatLon] = {}
+        self.id_manual_keyframes: ManualKeyframes = {}
         self.sidecar_dirty: bool = False
         self.entry: Optional[dict] = None  # current entry (for projection in mouse cb)
-        
+        self.sat_drag_plane_id: Optional[PlaneId] = None
+        self.sat_drag_moved: bool = False
+        self.pending_interp_id: Optional[PlaneId] = None
+        self.pending_interp_frame_idx: Optional[int] = None
 
 
 def _nearest_point_idx(
@@ -1109,6 +1262,9 @@ def make_mouse_callback(state: AnnotatorState):
                     idx = _nearest_point_idx(state, x, sat_y)
                     if idx is not None:
                         state.drag_idx = idx
+                        state.sat_drag_moved = False
+                        if idx < len(state.point_ids):
+                            state.sat_drag_plane_id = state.point_ids[idx]
                 else:
                     # Add new point
                     lat, lon = pixel_to_latlon(
@@ -1133,14 +1289,9 @@ def make_mouse_callback(state: AnnotatorState):
                         state.next_plane_id += 1
                     state.points.append((lat, lon))
                     state.point_ids.append(plane_id)
-                    uv = (
-                        _project_to_camera_clamped(
-                            lat, lon, state.entry, state.cam_w_orig, state.cam_h_orig
-                        )
-                        if state.entry else None
-                    )
-                    state.points_pixel.append(uv)
+                    state.points_pixel.append(None)
                     state.id_last_latlon[plane_id] = (lat, lon)
+                    state.id_manual_keyframes.setdefault(plane_id, set()).add(state.current_idx)
                     state.sidecar_dirty = True
                     state.dirty = True
 
@@ -1156,19 +1307,11 @@ def make_mouse_callback(state: AnnotatorState):
                     state.zoom, state.width, state.sat_h,
                 )
                 state.points[state.drag_idx] = (lat, lon)
-                # Recompute projection for the moved point
-                uv = (
-                    _project_to_camera_clamped(
-                        lat, lon, state.entry, state.cam_w_orig, state.cam_h_orig
-                    )
-                    if state.entry else None
-                )
-                if state.drag_idx < len(state.points_pixel):
-                    state.points_pixel[state.drag_idx] = uv
                 if state.drag_idx < len(state.point_ids):
                     moved_id = state.point_ids[state.drag_idx]
                     state.id_last_latlon[moved_id] = (lat, lon)
                     state.sidecar_dirty = True
+                state.sat_drag_moved = True
                 state.dirty = True
             elif state.cam_drag_idx is not None:
                 # Convert panel coords to original image coords
@@ -1186,7 +1329,13 @@ def make_mouse_callback(state: AnnotatorState):
 
         elif event == cv2.EVENT_LBUTTONUP:
             if state.drag_idx is not None:
+                if state.sat_drag_moved and state.sat_drag_plane_id is not None:
+                    state.pending_interp_id = state.sat_drag_plane_id
+                    state.pending_interp_frame_idx = state.current_idx
+                    state.dirty = True
                 state.drag_idx = None
+                state.sat_drag_moved = False
+                state.sat_drag_plane_id = None
             if state.cam_drag_idx is not None:
                 state.cam_drag_idx = None
 
@@ -1209,9 +1358,13 @@ def annotate_session(
     _tile_cache.clear()
 
     gt_data = load_gt_data(gt_path)
-    loaded_next_id, id_block_intervals, loaded_id_last_latlon, stored_frame_point_ids = (
-        load_plane_state(gt_path)
-    )
+    (
+        loaded_next_id,
+        id_block_intervals,
+        loaded_id_last_latlon,
+        stored_frame_point_ids,
+        loaded_manual_keyframes,
+    ) = load_plane_state(gt_path)
     ids_changed, frame_point_ids, boot_next_id = bootstrap_frame_point_ids(
         gt_data, state_frame_point_ids=stored_frame_point_ids
     )
@@ -1223,6 +1376,12 @@ def annotate_session(
         loaded_next_id,
         _max_valid_plane_id(frame_point_ids) + 1,
     )
+    id_manual_keyframes = (
+        loaded_manual_keyframes
+        if loaded_manual_keyframes
+        else _infer_manual_keyframes_from_gt(gt_data, frame_point_ids)
+    )
+    _prune_manual_keyframes(id_manual_keyframes, frame_point_ids)
 
     if ids_changed:
         _write_gt_data(gt_data, gt_path)
@@ -1232,6 +1391,7 @@ def annotate_session(
         id_block_intervals=id_block_intervals,
         id_last_latlon=id_last_latlon,
         frame_point_ids=frame_point_ids,
+        id_manual_keyframes=id_manual_keyframes,
     )
 
     n = len(gt_data)
@@ -1254,6 +1414,7 @@ def annotate_session(
     state.id_block_intervals = id_block_intervals
     state.id_last_latlon = id_last_latlon
     state.frame_point_ids = frame_point_ids
+    state.id_manual_keyframes = id_manual_keyframes
 
     idx = 0
     redraw = True
@@ -1272,6 +1433,7 @@ def annotate_session(
             id_block_intervals=state.id_block_intervals,
             id_last_latlon=state.id_last_latlon,
             frame_point_ids=state.frame_point_ids,
+            id_manual_keyframes=state.id_manual_keyframes,
         )
         state.sidecar_dirty = False
 
@@ -1331,6 +1493,178 @@ def annotate_session(
         state.sidecar_dirty = True
         return repaired
 
+    def frame_point_index(frame_idx: int, plane_id: PlaneId) -> Optional[int]:
+        return _id_index_in_frame(state.frame_point_ids, frame_idx, plane_id)
+
+    def apply_state_points_to_gt(entry_idx: int) -> None:
+        while len(state.frame_point_ids) < len(gt_data):
+            state.frame_point_ids.append([])
+
+        if state.points:
+            gt_data[entry_idx]["planes_latlon"] = [[lat, lon] for lat, lon in state.points]
+            state.frame_point_ids[entry_idx] = [int(pid) for pid in state.point_ids]
+            normalized_pixel: List[Optional[Tuple[int, int]]] = []
+            for i in range(len(state.points)):
+                uv = state.points_pixel[i] if i < len(state.points_pixel) else None
+                normalized_pixel.append(uv)
+            gt_data[entry_idx]["planes_pixel"] = [
+                list(uv) if uv is not None else None for uv in normalized_pixel
+            ]
+        else:
+            gt_data[entry_idx].pop("planes_latlon", None)
+            gt_data[entry_idx].pop("planes_pixel", None)
+            state.frame_point_ids[entry_idx] = []
+        gt_data[entry_idx].pop("planes_ids", None)
+
+    def get_frame_point(frame_idx: int, plane_id: PlaneId) -> Optional[LatLon]:
+        point_idx = frame_point_index(frame_idx, plane_id)
+        if point_idx is None:
+            return None
+        raw_points = gt_data[frame_idx].get("planes_latlon", [])
+        try:
+            lat = float(raw_points[point_idx][0])
+            lon = float(raw_points[point_idx][1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        return lat, lon
+
+    def set_frame_point(
+        frame_idx: int,
+        plane_id: PlaneId,
+        point: LatLon,
+        clear_pixel_override: bool = False,
+    ) -> bool:
+        point_idx = frame_point_index(frame_idx, plane_id)
+        if point_idx is None:
+            return False
+        entry = gt_data[frame_idx]
+        raw_points = entry.get("planes_latlon", [])
+        if not isinstance(raw_points, list) or point_idx >= len(raw_points):
+            return False
+
+        changed = False
+        old_point: Optional[LatLon]
+        try:
+            old_point = (float(raw_points[point_idx][0]), float(raw_points[point_idx][1]))
+        except (TypeError, ValueError, IndexError):
+            old_point = None
+        if old_point is None or not _latlon_equal(old_point, point, POINT_MATCH_TOL):
+            raw_points[point_idx] = [point[0], point[1]]
+            changed = True
+
+        if clear_pixel_override and "planes_pixel" in entry:
+            raw_pixels = entry.get("planes_pixel", [])
+            if isinstance(raw_pixels, list):
+                while len(raw_pixels) < len(raw_points):
+                    raw_pixels.append(None)
+                    changed = True
+                if point_idx < len(raw_pixels) and raw_pixels[point_idx] is not None:
+                    raw_pixels[point_idx] = None
+                    changed = True
+                entry["planes_pixel"] = raw_pixels
+            else:
+                del entry["planes_pixel"]
+                changed = True
+
+        return changed
+
+    def interpolate_segment(
+        plane_id: PlaneId,
+        start_idx: int,
+        end_idx: int,
+    ) -> bool:
+        if end_idx <= start_idx:
+            return False
+        start_point = get_frame_point(start_idx, plane_id)
+        end_point = get_frame_point(end_idx, plane_id)
+        if start_point is None or end_point is None:
+            return False
+
+        changed = False
+        span = end_idx - start_idx
+        for frame_idx in range(start_idx + 1, end_idx):
+            if frame_point_index(frame_idx, plane_id) is None:
+                continue  # missing frame policy: update only existing IDs
+            alpha = (frame_idx - start_idx) / span
+            lat = start_point[0] + (end_point[0] - start_point[0]) * alpha
+            lon = start_point[1] + (end_point[1] - start_point[1]) * alpha
+            changed = set_frame_point(
+                frame_idx=frame_idx,
+                plane_id=plane_id,
+                point=(lat, lon),
+                clear_pixel_override=False,
+            ) or changed
+        return changed
+
+    def apply_pending_interpolation(current_frame_idx: int) -> bool:
+        plane_id = state.pending_interp_id
+        keyframe_idx = state.pending_interp_frame_idx
+        state.pending_interp_id = None
+        state.pending_interp_frame_idx = None
+
+        if plane_id is None or keyframe_idx is None:
+            return False
+        if keyframe_idx != current_frame_idx:
+            return False
+
+        # Keep gt_data in sync with current in-memory edits before interpolation.
+        apply_state_points_to_gt(current_frame_idx)
+
+        changed = False
+        current_point = get_frame_point(current_frame_idx, plane_id)
+        if current_point is None:
+            return False
+        changed = set_frame_point(
+            frame_idx=current_frame_idx,
+            plane_id=plane_id,
+            point=current_point,
+            clear_pixel_override=False,
+        ) or changed
+
+        keyframes = state.id_manual_keyframes.setdefault(plane_id, set())
+        if current_frame_idx not in keyframes:
+            keyframes.add(current_frame_idx)
+            changed = True
+
+        valid_keyframes = {
+            frame_idx
+            for frame_idx in keyframes
+            if frame_point_index(frame_idx, plane_id) is not None
+        }
+        if valid_keyframes != keyframes:
+            state.id_manual_keyframes[plane_id] = valid_keyframes
+            keyframes = valid_keyframes
+            changed = True
+        if not keyframes:
+            state.id_manual_keyframes.pop(plane_id, None)
+            return changed
+
+        prev_keyframes = [f for f in keyframes if f < current_frame_idx]
+        next_keyframes = [f for f in keyframes if f > current_frame_idx]
+        prev_keyframe = max(prev_keyframes) if prev_keyframes else None
+        next_keyframe = min(next_keyframes) if next_keyframes else None
+
+        if prev_keyframe is not None:
+            changed = interpolate_segment(
+                plane_id=plane_id,
+                start_idx=prev_keyframe,
+                end_idx=current_frame_idx,
+            ) or changed
+        if next_keyframe is not None:
+            changed = interpolate_segment(
+                plane_id=plane_id,
+                start_idx=current_frame_idx,
+                end_idx=next_keyframe,
+            ) or changed
+
+        state.id_last_latlon = build_id_last_latlon_from_gt(
+            gt_data,
+            state.frame_point_ids,
+            base=state.id_last_latlon,
+        )
+        state.sidecar_dirty = True
+        return changed
+
     def filter_blocked_points(
         frame_idx: int,
         points: List[LatLon],
@@ -1370,6 +1704,13 @@ def annotate_session(
             deleted_ids=deleted_ids,
             delete_start_idx=delete_start_idx,
             points_pixel=points_pixel,
+        )
+        if _prune_manual_keyframes(state.id_manual_keyframes, state.frame_point_ids):
+            state.sidecar_dirty = True
+        state.id_last_latlon = build_id_last_latlon_from_gt(
+            gt_data,
+            state.frame_point_ids,
+            base=state.id_last_latlon,
         )
         persist_sidecar()
 
@@ -1441,6 +1782,7 @@ def annotate_session(
                     state.points_pixel,
                     state.cam_w_orig,
                     state.cam_h_orig,
+                    entry=entry,
                 )
                 if normalized_changed:
                     state.dirty = True
@@ -1463,13 +1805,17 @@ def annotate_session(
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
 
-                if state.dirty:
+                if state.dirty and state.drag_idx is None and state.cam_drag_idx is None:
                     persist_current_entry(idx)
                     state.dirty = False
 
                 redraw = False
 
             key = cv2.waitKeyEx(30)
+            if state.pending_interp_id is not None:
+                if apply_pending_interpolation(idx):
+                    state.dirty = True
+                redraw = True
 
             if _key_matches(key, KEY_NEXT):  # n or Right-arrow
                 persist_current_entry(idx)

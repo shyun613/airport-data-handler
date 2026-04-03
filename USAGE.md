@@ -148,7 +148,13 @@ python extract_ros2_images.py \
 
 ## 4. `visualize_ego_pose.py` — Ego Pose 시각화
 
-`gt_meta.json`의 각 엔트리에 대해 **카메라 이미지(위) + 위성사진 위에 빨간 점(아래)** 을 합성해 JPEG로 저장.
+`gt_meta.json`을 이용해 ego pose 시각화 이미지를 저장.
+
+- `--mode normal` (기본): **카메라 이미지(위) + 위성사진(아래)**
+- `--mode pano`: **상단 tele + 하단(left | satellite(ego) | right)**
+  - 기준 타임스탬프는 `tele`
+  - `left/right/ego`는 tele 기준 최근접 매칭
+  - 출력 경로: `{output-dir}/{date}/{scene}/pano/{tele_timestamp}.jpg`
 
 ```bash
 # 단일 파일
@@ -169,6 +175,13 @@ python visualize_ego_pose.py \
   --samples-root data/icn/samples \
   --output-dir /tmp/viz_test \
   --every-n 50 --max-count 10
+
+# Pano 모드 (tele 기준 최근접 매칭)
+python visualize_ego_pose.py \
+  --gt-root    data/icn/annos/dcv \
+  --samples-root data/icn/samples \
+  --output-dir output/viz \
+  --mode pano
 ```
 
 | 옵션 | 기본값 | 설명 |
@@ -177,6 +190,7 @@ python visualize_ego_pose.py \
 | `--gt-root` | *(필수)* | 재귀 탐색 루트 (`--gt-json`과 택1) |
 | `--samples-root` | `data/icn/samples` | 카메라 이미지 루트 |
 | `--output-dir` | *(필수)* | 출력 루트 (samples 폴더 구조 미러링) |
+| `--mode` | `normal` | 시각화 모드 (`normal` 또는 `pano`) |
 | `--width` | `960` | 출력 이미지 폭 (px) |
 | `--map-height` | `480` | 위성사진 높이 (px) |
 | `--zoom` | `18` | 위성사진 줌 레벨 |
