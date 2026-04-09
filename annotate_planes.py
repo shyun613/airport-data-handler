@@ -15,7 +15,10 @@ Controls:
   - / +                             Zoom out / in satellite map
   n / Right-arrow                  Next entry (auto-saves)
   p / Left-arrow                   Previous entry (auto-saves)
+  Up-arrow                         Jump forward 10 frames (auto-saves)
+  Down-arrow                       Jump back 10 frames (auto-saves)
   ]                                Next scene/folder (auto-saves)
+  [                                Previous scene/folder (auto-saves)
   q / Esc                          Quit (auto-saves)
 """
 
@@ -66,8 +69,12 @@ DISPLAY_SCALE = 1.5
 # and low byte for robustness.
 KEY_NEXT = {ord("n"), ord("N"), 83, 2555904, 65363, 63235}
 KEY_PREV = {ord("p"), ord("P"), 81, 2424832, 65361, 63234}
+KEY_JUMP_FWD = {0, 82, 2490368, 65362, 63232}   # Up arrow   → +10
+KEY_JUMP_BACK = {1, 84, 2621440, 65364, 63233}  # Down arrow → −10
+FRAME_JUMP = 10
 KEY_QUIT = {ord("q"), ord("Q"), 27}
 KEY_NEXT_SCENE = {ord("]"), ord("}"), 93, 125, 65366, 63277}
+KEY_PREV_SCENE = {ord("["), ord("{"), 91, 123}
 KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
 KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
 ZOOM_MIN = 3
@@ -1353,7 +1360,9 @@ def annotate_session(
     map_height: int,
     zoom: int,
     window_on_terminal_monitor: bool,
-) -> bool:
+    start_at_last: bool = False,
+) -> str:
+    """Run an annotation session. Returns "next", "prev", or "exit"."""
     # Keep tile cache scoped to one scene/folder session.
     _tile_cache.clear()
 
@@ -1397,7 +1406,7 @@ def annotate_session(
     n = len(gt_data)
     if n == 0:
         print(f"[warn] empty gt file: {gt_path}")
-        return False
+        return "next"
 
     scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
     win_name = f"Annotate Planes — {scene_label}"
@@ -1416,9 +1425,9 @@ def annotate_session(
     state.frame_point_ids = frame_point_ids
     state.id_manual_keyframes = id_manual_keyframes
 
-    idx = 0
+    idx = n - 1 if start_at_last else 0
     redraw = True
-    should_exit = False
+    nav_action = "next"
     last_reported_idx: Optional[int] = None
 
     # Load existing points for first entry
@@ -1906,6 +1915,11 @@ def annotate_session(
 
             elif _key_matches(key, KEY_PREV):  # p or Left-arrow
                 persist_current_entry(idx)
+                if idx == 0:
+                    # On the first frame, jump back to the previous scene's
+                    # last frame (main() handles scene navigation).
+                    nav_action = "prev"
+                    break
                 if idx > 0:
                     idx -= 1
                     state.points = load_points(idx)
@@ -1934,6 +1948,125 @@ def annotate_session(
                     state.dirty = False
                     redraw = True
 
+            elif _key_matches(key, KEY_JUMP_FWD):
+                # Up-arrow : jump forward 10 frames (carry labels forward
+                # frame-by-frame so interpolation/propagation still applies).
+                persist_current_entry(idx)
+                steps = min(FRAME_JUMP, n - 1 - idx)
+                for _ in range(steps):
+                    next_idx = idx + 1
+                    next_entry = gt_data[next_idx]
+                    next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
+                    carried_pairs = _filter_points_with_ids_in_sat_view(
+                        points=state.points,
+                        point_ids=state.point_ids,
+                        center_lat=next_lat0,
+                        center_lon=next_lon0,
+                        zoom=state.zoom,
+                        width=width,
+                        sat_h=map_height,
+                    )
+                    carried_pairs = [
+                        (point, plane_id)
+                        for point, plane_id in carried_pairs
+                        if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
+                    ]
+                    existing_points = load_points(next_idx)
+                    existing_ids = load_point_ids(next_idx)
+                    existing_pixels = load_points_pixel(next_idx)
+                    (
+                        existing_points,
+                        existing_ids,
+                        existing_pixels,
+                        existing_filtered,
+                    ) = filter_blocked_points(
+                        frame_idx=next_idx,
+                        points=existing_points,
+                        point_ids=existing_ids,
+                        points_pixel=existing_pixels,
+                    )
+                    if existing_filtered:
+                        persist_entry(
+                            entry_idx=next_idx,
+                            points=existing_points,
+                            point_ids=existing_ids,
+                            points_pixel=existing_pixels,
+                        )
+
+                    if existing_points:
+                        merged_points = list(existing_points)
+                        merged_ids = list(existing_ids)
+                        merged_points_pixel = list(existing_pixels)
+                        existing_id_set = set(merged_ids)
+                        merged_changed = False
+                        for point, plane_id in carried_pairs:
+                            if plane_id in existing_id_set:
+                                continue
+                            merged_points.append(point)
+                            merged_ids.append(plane_id)
+                            merged_points_pixel.append(None)
+                            existing_id_set.add(plane_id)
+                            merged_changed = True
+                        state.points = merged_points
+                        state.point_ids = merged_ids
+                        state.points_pixel = merged_points_pixel
+                        if merged_changed:
+                            persist_entry(
+                                entry_idx=next_idx,
+                                points=state.points,
+                                point_ids=state.point_ids,
+                                points_pixel=state.points_pixel,
+                            )
+                    else:
+                        state.points = [point for point, _ in carried_pairs]
+                        state.point_ids = [plane_id for _, plane_id in carried_pairs]
+                        state.points_pixel = [None] * len(state.points)
+                        persist_entry(
+                            entry_idx=next_idx,
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            points_pixel=state.points_pixel,
+                        )
+                    idx = next_idx
+                if steps > 0:
+                    state.drag_idx = None
+                    state.cam_drag_idx = None
+                    state.dirty = False
+                    redraw = True
+
+            elif _key_matches(key, KEY_JUMP_BACK):
+                # Down-arrow : jump back 10 frames (load target frame's saved
+                # labels; no carry-forward, matching KEY_PREV semantics).
+                persist_current_entry(idx)
+                target_idx = max(0, idx - FRAME_JUMP)
+                if target_idx != idx:
+                    idx = target_idx
+                    state.points = load_points(idx)
+                    state.point_ids = load_point_ids(idx)
+                    state.points_pixel = load_points_pixel(idx)
+                    (
+                        state.points,
+                        state.point_ids,
+                        state.points_pixel,
+                        jump_filtered,
+                    ) = filter_blocked_points(
+                        frame_idx=idx,
+                        points=state.points,
+                        point_ids=state.point_ids,
+                        points_pixel=state.points_pixel,
+                    )
+                    if jump_filtered:
+                        persist_entry(
+                            entry_idx=idx,
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            points_pixel=state.points_pixel,
+                        )
+                    state.drag_idx = None
+                    state.cam_drag_idx = None
+                    state.dirty = False
+                    redraw = True
+
             elif _key_matches(key, KEY_ZOOM_OUT):  # - : zoom out (see wider area)
                 if state.zoom > ZOOM_MIN:
                     state.zoom -= 1
@@ -1946,11 +2079,17 @@ def annotate_session(
 
             elif _key_matches(key, KEY_NEXT_SCENE):  # ] : next scene/folder
                 persist_current_entry(idx)
+                nav_action = "next"
+                break
+
+            elif _key_matches(key, KEY_PREV_SCENE):  # [ : prev scene/folder
+                persist_current_entry(idx)
+                nav_action = "prev"
                 break
 
             elif _key_matches(key, KEY_QUIT):  # q or Esc
                 persist_current_entry(idx)
-                should_exit = True
+                nav_action = "exit"
                 break
 
             # Redraw whenever drag is active (smooth drag)
@@ -1968,7 +2107,7 @@ def annotate_session(
     plane_path = get_plane_path(gt_path)
     annotated = sum(1 for e in gt_data if e.get("planes_latlon"))
     print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
-    return should_exit
+    return nav_action
 
 
 # ---------------------------------------------------------------------------
@@ -2037,23 +2176,37 @@ def main() -> int:
         print(f"[ERROR] File not found: {gt_jsons[0]}", file=sys.stderr)
         return 2
 
-    for gt_path in gt_jsons:
+    i = 0
+    start_at_last = False
+    while 0 <= i < len(gt_jsons):
+        gt_path = gt_jsons[i]
         scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
         print(f"\n[{scene_label}]")
         try:
-            should_exit = annotate_session(
+            action = annotate_session(
                 gt_path=gt_path,
                 samples_root=samples_root,
                 width=scaled_width,
                 map_height=scaled_map_height,
                 zoom=args.zoom,
                 window_on_terminal_monitor=args.window_on_terminal_monitor,
+                start_at_last=start_at_last,
             )
-            if should_exit:
-                break
         except KeyboardInterrupt:
             print("\n[Interrupted]")
             break
+        if action == "exit":
+            break
+        if action == "prev":
+            if i == 0:
+                # Already at the first scene — stay here, restart at first frame.
+                start_at_last = False
+                continue
+            i -= 1
+            start_at_last = True
+        else:  # "next"
+            i += 1
+            start_at_last = False
 
     print("\nDone.")
     return 0
