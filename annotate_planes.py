@@ -25,6 +25,8 @@ Controls:
 from __future__ import annotations
 
 import argparse
+import bisect
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
@@ -80,6 +82,10 @@ KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
 ZOOM_MIN = 3
 ZOOM_MAX = 20
 POINT_MATCH_TOL = 1e-9
+
+# Front → tele annotation propagation: match frames whose image timestamps
+# (ns-encoded filename stems) differ by at most 50 ms.
+TELE_PROPAGATION_TOL_NS = 50_000_000
 
 PlaneId = int
 LatLon = Tuple[float, float]
@@ -928,6 +934,70 @@ def _write_gt_data(gt_data: List[dict], gt_path: Path) -> None:
     )
 
 
+def _entry_timestamp_ns(entry: dict) -> Optional[int]:
+    """Parse the ns-encoded timestamp from an entry's image filename stem."""
+    img_rel = entry.get("images")
+    if not img_rel:
+        return None
+    try:
+        return int(Path(str(img_rel)).stem)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_tele_ts_index(
+    tele_gt_data: List[dict],
+) -> Tuple[List[int], List[int]]:
+    """Return (sorted_ts_ns, entry_idx) parallel lists for bisect lookups."""
+    pairs: List[Tuple[int, int]] = []
+    for idx, entry in enumerate(tele_gt_data):
+        ts = _entry_timestamp_ns(entry)
+        if ts is not None:
+            pairs.append((ts, idx))
+    pairs.sort(key=lambda p: p[0])
+    sorted_ts = [ts for ts, _ in pairs]
+    idx_list = [i for _, i in pairs]
+    return sorted_ts, idx_list
+
+
+def _find_nearest_tele_idx(
+    target_ts_ns: int,
+    sorted_ts: List[int],
+    idx_list: List[int],
+    tol_ns: int,
+) -> Optional[int]:
+    """Locate the tele entry whose timestamp is closest to target within tol_ns."""
+    if not sorted_ts:
+        return None
+    pos = bisect.bisect_left(sorted_ts, target_ts_ns)
+    best_idx: Optional[int] = None
+    best_delta = tol_ns + 1
+    for cand_pos in (pos - 1, pos):
+        if 0 <= cand_pos < len(sorted_ts):
+            delta = abs(sorted_ts[cand_pos] - target_ts_ns)
+            if delta < best_delta:
+                best_delta = delta
+                best_idx = idx_list[cand_pos]
+    if best_idx is None or best_delta > tol_ns:
+        return None
+    return best_idx
+
+
+@dataclass
+class TeleContext:
+    """In-memory state for the sibling tele session that front propagates into."""
+
+    gt_path: Path
+    gt_data: List[dict]
+    next_plane_id: int
+    id_block_intervals: BlockIntervals
+    id_last_latlon: Dict[PlaneId, LatLon]
+    frame_point_ids: List[List[PlaneId]]
+    id_manual_keyframes: ManualKeyframes
+    ts_sorted: List[int]
+    idx_list: List[int]
+
+
 def save_points(
     gt_data: List[dict],
     frame_point_ids: List[List[PlaneId]],
@@ -1403,6 +1473,54 @@ def annotate_session(
         id_manual_keyframes=id_manual_keyframes,
     )
 
+    # --- Front → tele propagation setup -----------------------------------
+    # When annotating a "front" session, mirror labels to the matching tele
+    # frame (timestamp-matched, ±TELE_PROPAGATION_TOL_NS).
+    tele_ctx: Optional[TeleContext] = None
+    if gt_path.parent.name == "front":
+        tele_gt_path = gt_path.parent.parent / "tele" / gt_path.name
+        if tele_gt_path.exists():
+            try:
+                tele_gt_data = load_gt_data(tele_gt_path)
+                (
+                    tele_next_id,
+                    tele_block_intervals,
+                    tele_id_last_latlon,
+                    tele_stored_frame_ids,
+                    tele_manual_keyframes,
+                ) = load_plane_state(tele_gt_path)
+                _, tele_frame_ids, tele_boot_next = bootstrap_frame_point_ids(
+                    tele_gt_data, state_frame_point_ids=tele_stored_frame_ids
+                )
+                tele_ts_sorted, tele_idx_list = _build_tele_ts_index(tele_gt_data)
+                tele_ctx = TeleContext(
+                    gt_path=tele_gt_path,
+                    gt_data=tele_gt_data,
+                    next_plane_id=max(
+                        tele_next_id,
+                        tele_boot_next,
+                        _max_valid_plane_id(tele_frame_ids) + 1,
+                    ),
+                    id_block_intervals=tele_block_intervals,
+                    id_last_latlon=tele_id_last_latlon,
+                    frame_point_ids=tele_frame_ids,
+                    id_manual_keyframes=tele_manual_keyframes,
+                    ts_sorted=tele_ts_sorted,
+                    idx_list=tele_idx_list,
+                )
+                print(
+                    f"[front→tele] propagation enabled "
+                    f"({len(tele_ts_sorted)} tele frames indexed)"
+                )
+            except Exception as exc:
+                print(f"[front→tele] failed to load tele context: {exc}")
+                tele_ctx = None
+        else:
+            print(
+                f"[front→tele] no sibling 'tele/' found at {tele_gt_path}, "
+                "propagation disabled"
+            )
+
     n = len(gt_data)
     if n == 0:
         print(f"[warn] empty gt file: {gt_path}")
@@ -1695,6 +1813,59 @@ def annotate_session(
             changed = True
         return filtered_points, filtered_ids, filtered_pixels, changed
 
+    def propagate_to_tele(
+        front_idx: int,
+        points: List[LatLon],
+        point_ids: List[PlaneId],
+    ) -> None:
+        """Mirror the front frame's labels to the timestamp-matched tele frame.
+
+        Only runs when a tele sibling context was successfully loaded. Updates
+        the in-memory tele gt_data + sidecar and writes both to disk.
+        """
+        if tele_ctx is None:
+            return
+        front_ts = _entry_timestamp_ns(gt_data[front_idx])
+        if front_ts is None:
+            return
+        tele_idx = _find_nearest_tele_idx(
+            front_ts,
+            tele_ctx.ts_sorted,
+            tele_ctx.idx_list,
+            TELE_PROPAGATION_TOL_NS,
+        )
+        if tele_idx is None:
+            return  # no tele frame within 50 ms
+        # Ensure sidecar list length tracks gt_data.
+        while len(tele_ctx.frame_point_ids) < len(tele_ctx.gt_data):
+            tele_ctx.frame_point_ids.append([])
+        tele_entry = tele_ctx.gt_data[tele_idx]
+        if points:
+            tele_entry["planes_latlon"] = [[lat, lon] for lat, lon in points]
+            # planes_pixel is camera-specific; clear so tele recomputes.
+            tele_entry["planes_pixel"] = [None] * len(points)
+            tele_ctx.frame_point_ids[tele_idx] = [int(pid) for pid in point_ids]
+            for (lat, lon), pid in zip(points, point_ids):
+                tele_ctx.id_last_latlon[int(pid)] = (lat, lon)
+            tele_ctx.next_plane_id = max(
+                tele_ctx.next_plane_id,
+                max((int(pid) for pid in point_ids), default=0) + 1,
+            )
+        else:
+            tele_entry.pop("planes_latlon", None)
+            tele_entry.pop("planes_pixel", None)
+            tele_ctx.frame_point_ids[tele_idx] = []
+        tele_entry.pop("planes_ids", None)
+        _write_gt_data(tele_ctx.gt_data, tele_ctx.gt_path)
+        save_plane_state(
+            gt_path=tele_ctx.gt_path,
+            next_plane_id=tele_ctx.next_plane_id,
+            id_block_intervals=tele_ctx.id_block_intervals,
+            id_last_latlon=tele_ctx.id_last_latlon,
+            frame_point_ids=tele_ctx.frame_point_ids,
+            id_manual_keyframes=tele_ctx.id_manual_keyframes,
+        )
+
     def persist_entry(
         entry_idx: int,
         points: List[LatLon],
@@ -1714,6 +1885,7 @@ def annotate_session(
             delete_start_idx=delete_start_idx,
             points_pixel=points_pixel,
         )
+        propagate_to_tele(entry_idx, points, point_ids)
         if _prune_manual_keyframes(state.id_manual_keyframes, state.frame_point_ids):
             state.sidecar_dirty = True
         state.id_last_latlon = build_id_last_latlon_from_gt(
