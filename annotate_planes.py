@@ -60,6 +60,8 @@ COLOR_EGO_OUTLINE = (240, 240, 240)
 POINT_RADIUS = 8
 EGO_RADIUS = 7
 EGO_HEADING_LENGTH_M = 8.0
+COLOR_FOV = (0, 0, 0)         # black (BGR)
+FOV_LINE_THICKNESS = 2
 DRAG_RADIUS = 15              # pixels to detect nearest point for drag/delete
 STATUS_HEIGHT = 28
 STATUS_BG = (40, 40, 40)
@@ -293,6 +295,70 @@ def _vehicle_forward_latlon(entry: dict, distance_m: float) -> Optional[LatLon]:
         north_m=north_m,
         lat0=lat0,
         lon0=lon0,
+    )
+
+
+def _camera_ray_bearing_latlon(
+    entry: dict,
+    u_px: float,
+    v_px: float,
+    distance_m: float,
+) -> Optional[LatLon]:
+    """Return lat/lon of a point `distance_m` away along the camera ray
+    passing through image pixel (u_px, v_px), projected onto the horizontal
+    ENU plane. Returns None if entry lacks intrinsics/extrinsics/pose or if
+    the ray has no horizontal component."""
+    intr = entry.get("intrinsics")
+    extr = entry.get("extrinsics")
+    pose = entry.get("pose")
+    if not intr or not extr or not isinstance(pose, list) or len(pose) < 6:
+        return None
+    try:
+        K = np.array(intr[0], dtype=float)
+        L2C = np.array(extr[0], dtype=float)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if K.shape != (3, 3) or L2C.shape != (4, 4):
+        return None
+
+    fx = K[0, 0]
+    fy = K[1, 1]
+    cx = K[0, 2]
+    cy = K[1, 2]
+    if fx == 0.0 or fy == 0.0:
+        return None
+
+    # Camera-frame ray direction through pixel (u, v).
+    dir_cam = np.array(
+        [(u_px - cx) / fx, (v_px - cy) / fy, 1.0],
+        dtype=float,
+    )
+
+    # Camera → lidar(LFD) using rotation part of L2C (direction only, ignore
+    # translation).
+    dir_lfd = L2C[:3, :3].T @ dir_cam
+
+    # LFD → FLU (inverse of the FLU→LFD mapping used in project_to_camera).
+    flu = np.array(
+        [dir_lfd[1], dir_lfd[0], -dir_lfd[2]],
+        dtype=float,
+    )
+
+    # FLU → ENU using vehicle yaw (same convention as _vehicle_forward_latlon).
+    yaw = math.radians(float(pose[5]))
+    east = flu[0] * math.cos(yaw) - flu[1] * math.sin(yaw)
+    north = flu[0] * math.sin(yaw) + flu[1] * math.cos(yaw)
+
+    horiz_norm = math.hypot(east, north)
+    if horiz_norm == 0.0:
+        return None
+
+    scale = distance_m / horiz_norm
+    return _enu_offset_to_latlon(
+        east_m=east * scale,
+        north_m=north * scale,
+        lat0=float(pose[0]),
+        lon0=float(pose[1]),
     )
 
 
@@ -1124,6 +1190,44 @@ def render_frame(
 
     # Draw ego position (red dot at center) with a forward-direction bar.
     ego_px = latlon_to_pixel(lat0, lon0, lat0, lon0, zoom, width, map_height)
+
+    # Draw camera horizontal FOV boundary lines on satellite (black).
+    if (
+        entry.get("intrinsics")
+        and entry.get("extrinsics")
+        and entry.get("pose")
+        and cam_w_orig > 0
+        and cam_h_orig > 0
+    ):
+        try:
+            K_cam = np.array(entry["intrinsics"][0], dtype=float)
+            cy_px = float(K_cam[1, 2])
+        except (TypeError, ValueError, IndexError):
+            cy_px = None
+        if cy_px is not None:
+            # Extend FOV lines far enough to reach (and exceed) the satellite
+            # panel edges — cv2.line will clip out-of-bounds endpoints.
+            mpp = (
+                156543.03392
+                * math.cos(math.radians(lat0))
+                / (2 ** zoom)
+            )
+            fov_dist_m = math.hypot(width, map_height) * mpp
+            for edge_u in (0.0, float(cam_w_orig - 1)):
+                edge_latlon = _camera_ray_bearing_latlon(
+                    entry, edge_u, cy_px, fov_dist_m
+                )
+                if edge_latlon is None:
+                    continue
+                edge_px = latlon_to_pixel(
+                    edge_latlon[0], edge_latlon[1],
+                    lat0, lon0, zoom, width, map_height,
+                )
+                cv2.line(
+                    sat_bgr, ego_px, edge_px, COLOR_FOV,
+                    FOV_LINE_THICKNESS, cv2.LINE_AA,
+                )
+
     ego_forward = _vehicle_forward_latlon(entry, EGO_HEADING_LENGTH_M)
     if ego_forward is not None:
         head_px = latlon_to_pixel(
