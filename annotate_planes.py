@@ -10,7 +10,8 @@ for the next satellite panel are removed.
 Controls:
   Left-click          (satellite)  Add green annotation point
   Shift + Left-click  (satellite)  Drag nearest point to new position
-  Ctrl + Left-click   (satellite)  Delete nearest point
+  Ctrl + Left-click   (satellite)  Delete nearest point (+future frames)
+  Ctrl+Shift + Left-click          Delete nearest point (current frame only)
   Right-click         (satellite)  Delete nearest point (macOS-friendly)
   - / +                             Zoom out / in satellite map
   n / Right-arrow                  Next entry (auto-saves)
@@ -19,6 +20,8 @@ Controls:
   Down-arrow                       Jump back 10 frames (auto-saves)
   ]                                Next scene/folder (auto-saves)
   [                                Previous scene/folder (auto-saves)
+  z                                Toggle satellite preview window
+  t                                Toggle front→tele propagation (front only)
   q / Esc                          Quit (auto-saves)
 """
 
@@ -81,9 +84,14 @@ KEY_NEXT_SCENE = {ord("]"), ord("}"), 93, 125, 65366, 63277}
 KEY_PREV_SCENE = {ord("["), ord("{"), 91, 123}
 KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
 KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
+KEY_TOGGLE_SAT_PREVIEW = {ord("z"), ord("Z")}
+KEY_TOGGLE_PROPAGATION = {ord("t"), ord("T")}
 ZOOM_MIN = 3
 ZOOM_MAX = 20
 POINT_MATCH_TOL = 1e-9
+DEFAULT_CAM_INTRINSIC_YAML = "/Users/albert/data/icn/ego/cam_intrinsic.yaml"
+SAT_PREVIEW_WIN_NAME = "Satellite Preview (Default Zoom)"
+SAT_PREVIEW_CENTER_ROUND_DECIMALS = 5
 
 # Front → tele annotation propagation: match frames whose image timestamps
 # (ns-encoded filename stems) differ by at most 50 ms.
@@ -213,6 +221,49 @@ def _enu_offset_to_latlon(
     return lat, lon
 
 
+def _parse_float_list_yaml_section(text: str, section_name: str) -> Dict[str, List[float]]:
+    """Parse a simple YAML section where each row is: camera: [f1, f2, ...]."""
+    lines = text.replace("\t", " ").splitlines()
+    in_section = False
+    parsed: Dict[str, List[float]] = {}
+    row_pattern = re.compile(r"^\s*([A-Za-z0-9_]+)\s*:\s*\[(.*?)\]\s*$")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_section:
+            if stripped == f"{section_name}:":
+                in_section = True
+            continue
+
+        # Stop when the next top-level YAML section starts.
+        if not line.startswith(" "):
+            break
+
+        match = row_pattern.match(line)
+        if not match:
+            continue
+        cam = match.group(1)
+        vals = [v.strip() for v in match.group(2).split(",")]
+        parsed[cam] = [float(v) for v in vals if v]
+
+    return parsed
+
+
+def load_camera_distortion_map(cam_intrinsic_yaml: Path) -> Dict[str, np.ndarray]:
+    """Load {camera: distortion_coeffs} from cam_intrinsic.yaml cam_int_distortion."""
+    text = cam_intrinsic_yaml.read_text(encoding="utf-8")
+    raw = _parse_float_list_yaml_section(text, "cam_int_distortion")
+    distortions: Dict[str, np.ndarray] = {}
+    for cam, coeffs in raw.items():
+        if len(coeffs) < 4:
+            continue
+        distortions[cam] = np.array(coeffs, dtype=float)
+    return distortions
+
+
 # ---------------------------------------------------------------------------
 # 3-D projection: lat/lon → camera pixel
 # ---------------------------------------------------------------------------
@@ -227,7 +278,10 @@ def _latlon_to_enu(
 
 
 def project_to_camera(
-    lat: float, lon: float, entry: dict
+    lat: float,
+    lon: float,
+    entry: dict,
+    distortion_coeffs: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[int, int]]:
     """Project a lat/lon ground point onto the camera image plane.
 
@@ -273,7 +327,24 @@ def project_to_camera(
     if cam_pt[2] <= 0.0:
         return None  # behind camera
 
-    K = np.array(entry["intrinsics"][0])  # 3×3
+    K = np.array(entry["intrinsics"][0], dtype=float)  # 3×3
+    if K.shape != (3, 3):
+        return None
+
+    # Distortion-aware projection for raw images; fallback to pinhole when
+    # distortion is unavailable.
+    if distortion_coeffs is not None and distortion_coeffs.size >= 4:
+        try:
+            obj = np.array([[[cam_pt[0], cam_pt[1], cam_pt[2]]]], dtype=np.float64)
+            rvec = np.zeros((3, 1), dtype=np.float64)
+            tvec = np.zeros((3, 1), dtype=np.float64)
+            img_pts, _ = cv2.projectPoints(obj, rvec, tvec, K, distortion_coeffs)
+            u = float(img_pts[0, 0, 0])
+            v = float(img_pts[0, 0, 1])
+            return int(round(u)), int(round(v))
+        except cv2.error:
+            pass
+
     u = K[0, 0] * cam_pt[0] / cam_pt[2] + K[0, 2]
     v = K[1, 1] * cam_pt[1] / cam_pt[2] + K[1, 2]
     return int(round(u)), int(round(v))
@@ -303,6 +374,7 @@ def _camera_ray_bearing_latlon(
     u_px: float,
     v_px: float,
     distance_m: float,
+    distortion_coeffs: Optional[np.ndarray] = None,
 ) -> Optional[LatLon]:
     """Return lat/lon of a point `distance_m` away along the camera ray
     passing through image pixel (u_px, v_px), projected onto the horizontal
@@ -329,10 +401,24 @@ def _camera_ray_bearing_latlon(
         return None
 
     # Camera-frame ray direction through pixel (u, v).
-    dir_cam = np.array(
-        [(u_px - cx) / fx, (v_px - cy) / fy, 1.0],
-        dtype=float,
-    )
+    # If distortion is available, undistort first so the FOV ray follows
+    # the real edge angle seen in the raw image.
+    dir_cam: np.ndarray
+    if distortion_coeffs is not None and distortion_coeffs.size >= 4:
+        try:
+            src = np.array([[[u_px, v_px]]], dtype=np.float64)
+            und = cv2.undistortPoints(src, K, distortion_coeffs).reshape(-1, 2)[0]
+            dir_cam = np.array([float(und[0]), float(und[1]), 1.0], dtype=float)
+        except cv2.error:
+            dir_cam = np.array(
+                [(u_px - cx) / fx, (v_px - cy) / fy, 1.0],
+                dtype=float,
+            )
+    else:
+        dir_cam = np.array(
+            [(u_px - cx) / fx, (v_px - cy) / fy, 1.0],
+            dtype=float,
+        )
 
     # Camera → lidar(LFD) using rotation part of L2C (direction only, ignore
     # translation).
@@ -385,8 +471,14 @@ def _project_to_camera_clamped(
     entry: dict,
     img_w: int,
     img_h: int,
+    distortion_coeffs: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[int, int]]:
-    uv = project_to_camera(lat, lon, entry)
+    uv = project_to_camera(
+        lat,
+        lon,
+        entry,
+        distortion_coeffs=distortion_coeffs,
+    )
     if uv is None:
         return None
     return _clamp_uv_to_image(uv, img_w, img_h)
@@ -419,6 +511,7 @@ def _normalize_points_pixel(
     img_w: int,
     img_h: int,
     entry: Optional[dict] = None,
+    distortion_coeffs: Optional[np.ndarray] = None,
 ) -> Tuple[List[Optional[Tuple[int, int]]], bool]:
     normalized: List[Optional[Tuple[int, int]]] = []
     for i in range(len(points)):
@@ -440,6 +533,7 @@ def _normalize_points_pixel(
                 entry,
                 img_w,
                 img_h,
+                distortion_coeffs=distortion_coeffs,
             )
             # Backward compatibility: old files may contain auto-projection
             # snapshots in planes_pixel. Treat those as no manual override.
@@ -1131,9 +1225,16 @@ def render_frame(
     scene_label: str,
     points_pixel: Optional[List[Optional[Tuple[int, int]]]] = None,
     cam_drag_idx: Optional[int] = None,
+    camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
+    front_tele_status: Optional[str] = None,
+    sat_preview_status: Optional[str] = None,
 ) -> np.ndarray:
     lat0, lon0 = entry["pose"][0], entry["pose"][1]
     img_rel = entry["images"]
+    camera_name = Path(img_rel).parent.name
+    distortion_coeffs: Optional[np.ndarray] = None
+    if camera_distortion_map:
+        distortion_coeffs = camera_distortion_map.get(camera_name)
 
     # --- Camera image panel ---
     img_path = samples_root / img_rel
@@ -1163,7 +1264,12 @@ def render_frame(
                     uv_img = _clamp_uv_to_image(uv_override, cam_w_orig, cam_h_orig)
             if uv_img is None:
                 uv_img = _project_to_camera_clamped(
-                    plat, plon, entry, cam_w_orig, cam_h_orig
+                    plat,
+                    plon,
+                    entry,
+                    cam_w_orig,
+                    cam_h_orig,
+                    distortion_coeffs=distortion_coeffs,
                 )
                 if uv_img is None:
                     continue  # behind camera
@@ -1215,7 +1321,11 @@ def render_frame(
             fov_dist_m = math.hypot(width, map_height) * mpp
             for edge_u in (0.0, float(cam_w_orig - 1)):
                 edge_latlon = _camera_ray_bearing_latlon(
-                    entry, edge_u, cy_px, fov_dist_m
+                    entry,
+                    edge_u,
+                    cy_px,
+                    fov_dist_m,
+                    distortion_coeffs=distortion_coeffs,
                 )
                 if edge_latlon is None:
                     continue
@@ -1257,8 +1367,15 @@ def render_frame(
         f"Entry: {global_idx + 1}/{total_entries}  |  "
         f"Zoom: {zoom}  |  "
         f"Points: {len(points)}  |  "
-        f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom  |  "
-        f"click=add  shift+click=drag  ctrl/right-click=del"
+        f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom"
+    )
+    if front_tele_status is not None:
+        status_text += f"  [t] front→tele: {front_tele_status}"
+    if sat_preview_status is not None:
+        status_text += f"  [z] sat-preview: {sat_preview_status}"
+    status_text += (
+        "  |  click=add  shift+click=drag  ctrl=del+future  "
+        "ctrl+shift=del-current  right-click=del+future"
     )
     cv2.putText(
         status_bar, status_text,
@@ -1302,6 +1419,15 @@ class AnnotatorState:
         self.sat_drag_moved: bool = False
         self.pending_interp_id: Optional[PlaneId] = None
         self.pending_interp_frame_idx: Optional[int] = None
+        self.camera_distortion_coeffs: Optional[np.ndarray] = None
+        self.front_tele_propagation_enabled: bool = False
+        self.default_sat_zoom: int = 18
+        self.sat_preview_window_name: str = SAT_PREVIEW_WIN_NAME
+        self.sat_preview_enabled: bool = False
+        self.sat_preview_visible: bool = False
+        self.sat_preview_w: int = 480
+        self.sat_preview_h: int = 320
+        self.sat_preview_last_center: Optional[Tuple[float, float]] = None
 
 
 def _nearest_point_idx(
@@ -1339,7 +1465,12 @@ def _nearest_point_idx_cam(
                 uv_img = _clamp_uv_to_image(uv_override, state.cam_w_orig, state.cam_h_orig)
         if uv_img is None:
             uv_img = _project_to_camera_clamped(
-                plat, plon, state.entry, state.cam_w_orig, state.cam_h_orig
+                plat,
+                plon,
+                state.entry,
+                state.cam_w_orig,
+                state.cam_h_orig,
+                distortion_coeffs=state.camera_distortion_coeffs,
             )
             if uv_img is None:
                 continue
@@ -1400,7 +1531,7 @@ def _find_reusable_plane_id(
 
 
 def make_mouse_callback(state: AnnotatorState):
-    def delete_nearest_sat_point(px: int, py: int) -> None:
+    def delete_nearest_sat_point(px: int, py: int, current_frame_only: bool = False) -> None:
         idx = _nearest_point_idx(state, px, py)
         if idx is None:
             return
@@ -1408,12 +1539,110 @@ def make_mouse_callback(state: AnnotatorState):
         removed_id = state.point_ids.pop(idx)
         if idx < len(state.points_pixel):
             state.points_pixel.pop(idx)
-        if removed_id not in state.deleted_ids:
-            state.deleted_ids.append(removed_id)
-        _open_block_interval(state.id_block_intervals, removed_id, state.current_idx)
-        state.id_last_latlon[removed_id] = removed
-        state.sidecar_dirty = True
+        if not current_frame_only:
+            if removed_id not in state.deleted_ids:
+                state.deleted_ids.append(removed_id)
+            _open_block_interval(state.id_block_intervals, removed_id, state.current_idx)
+            state.id_last_latlon[removed_id] = removed
+            state.sidecar_dirty = True
         state.dirty = True
+
+    def close_sat_preview() -> None:
+        if not state.sat_preview_visible:
+            return
+        try:
+            cv2.destroyWindow(state.sat_preview_window_name)
+        except cv2.error:
+            pass
+        state.sat_preview_visible = False
+        state.sat_preview_last_center = None
+
+    def show_sat_preview(px: int, py: int) -> None:
+        if state.width <= 0 or state.sat_h <= 0:
+            return
+        cursor_lat, cursor_lon = pixel_to_latlon(
+            px,
+            py,
+            state.center_lat,
+            state.center_lon,
+            state.zoom,
+            state.width,
+            state.sat_h,
+        )
+        # Quantize center to avoid excessive cache churn while hovering.
+        center_lat = round(cursor_lat, SAT_PREVIEW_CENTER_ROUND_DECIMALS)
+        center_lon = round(cursor_lon, SAT_PREVIEW_CENTER_ROUND_DECIMALS)
+        center = (center_lat, center_lon)
+
+        preview_bgr = get_satellite_bgr(
+            lat=center_lat,
+            lon=center_lon,
+            width=state.sat_preview_w,
+            height=state.sat_preview_h,
+            zoom=state.default_sat_zoom,
+        )
+
+        # Draw current cursor position on the preview as a crosshair.
+        marker_x, marker_y = latlon_to_pixel(
+            cursor_lat,
+            cursor_lon,
+            center_lat,
+            center_lon,
+            state.default_sat_zoom,
+            state.sat_preview_w,
+            state.sat_preview_h,
+        )
+        marker_x = _clamp_int_to_size(marker_x, state.sat_preview_w)
+        marker_y = _clamp_int_to_size(marker_y, state.sat_preview_h)
+        cross_len = 10
+        # White outline for visibility on bright backgrounds.
+        cv2.line(
+            preview_bgr,
+            (marker_x - cross_len, marker_y),
+            (marker_x + cross_len, marker_y),
+            (255, 255, 255),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            preview_bgr,
+            (marker_x, marker_y - cross_len),
+            (marker_x, marker_y + cross_len),
+            (255, 255, 255),
+            3,
+            cv2.LINE_AA,
+        )
+        # Red center cross.
+        cv2.line(
+            preview_bgr,
+            (marker_x - cross_len, marker_y),
+            (marker_x + cross_len, marker_y),
+            (0, 0, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            preview_bgr,
+            (marker_x, marker_y - cross_len),
+            (marker_x, marker_y + cross_len),
+            (0, 0, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.circle(preview_bgr, (marker_x, marker_y), 2, (0, 0, 255), -1, cv2.LINE_AA)
+        try:
+            if not state.sat_preview_visible:
+                cv2.namedWindow(state.sat_preview_window_name, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(
+                    state.sat_preview_window_name,
+                    state.sat_preview_w,
+                    state.sat_preview_h,
+                )
+                state.sat_preview_visible = True
+            cv2.imshow(state.sat_preview_window_name, preview_bgr)
+            state.sat_preview_last_center = center
+        except cv2.error:
+            close_sat_preview()
 
     def on_mouse(event, x, y, flags, _param):
         # Convert window y to panel-local coordinates
@@ -1428,6 +1657,11 @@ def make_mouse_callback(state: AnnotatorState):
         shift = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
         ctrl = bool(flags & cv2.EVENT_FLAG_CTRLKEY)
 
+        if in_sat and state.sat_preview_enabled:
+            show_sat_preview(x, sat_y)
+        else:
+            close_sat_preview()
+
         if event == cv2.EVENT_LBUTTONDOWN:
             if in_cam and shift:
                 # Start drag on nearest projected point in camera panel
@@ -1435,7 +1669,10 @@ def make_mouse_callback(state: AnnotatorState):
                 if idx is not None:
                     state.cam_drag_idx = idx
             elif in_sat:
-                if ctrl:
+                if ctrl and shift:
+                    # Delete nearest point only on current frame.
+                    delete_nearest_sat_point(x, sat_y, current_frame_only=True)
+                elif ctrl:
                     # Delete nearest point (propagates to current+future frames)
                     delete_nearest_sat_point(x, sat_y)
                 elif shift:
@@ -1478,7 +1715,10 @@ def make_mouse_callback(state: AnnotatorState):
 
         elif event == cv2.EVENT_RBUTTONDOWN and in_sat:
             # On macOS, Ctrl+Left-click often arrives as right-click.
-            delete_nearest_sat_point(x, sat_y)
+            # Keep behavior consistent with left-click branches:
+            #   - Shift + right-click => current frame only
+            #   - right-click         => current + future frames
+            delete_nearest_sat_point(x, sat_y, current_frame_only=shift)
 
         elif event == cv2.EVENT_MOUSEMOVE:
             if state.drag_idx is not None and in_sat:
@@ -1535,6 +1775,8 @@ def annotate_session(
     zoom: int,
     window_on_terminal_monitor: bool,
     start_at_last: bool = False,
+    camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
+    front_tele_propagation_enabled: bool = False,
 ) -> str:
     """Run an annotation session. Returns "next", "prev", or "exit"."""
     # Keep tile cache scoped to one scene/folder session.
@@ -1577,11 +1819,13 @@ def annotate_session(
         id_manual_keyframes=id_manual_keyframes,
     )
 
+    is_front_session = gt_path.parent.name == "front"
+
     # --- Front → tele propagation setup -----------------------------------
     # When annotating a "front" session, mirror labels to the matching tele
     # frame (timestamp-matched, ±TELE_PROPAGATION_TOL_NS).
     tele_ctx: Optional[TeleContext] = None
-    if gt_path.parent.name == "front":
+    if is_front_session:
         tele_gt_path = gt_path.parent.parent / "tele" / gt_path.name
         if tele_gt_path.exists():
             try:
@@ -1613,7 +1857,7 @@ def annotate_session(
                     idx_list=tele_idx_list,
                 )
                 print(
-                    f"[front→tele] propagation enabled "
+                    f"[front→tele] context ready "
                     f"({len(tele_ts_sorted)} tele frames indexed)"
                 )
             except Exception as exc:
@@ -1641,11 +1885,21 @@ def annotate_session(
     state.width = width
     state.sat_h = map_height
     state.zoom = zoom
+    state.default_sat_zoom = zoom
+    state.sat_preview_w = max(320, min(960, int(width * 0.7)))
+    state.sat_preview_h = max(240, min(720, int(map_height * 0.7)))
     state.next_plane_id = next_plane_id
     state.id_block_intervals = id_block_intervals
     state.id_last_latlon = id_last_latlon
     state.frame_point_ids = frame_point_ids
     state.id_manual_keyframes = id_manual_keyframes
+    state.front_tele_propagation_enabled = bool(front_tele_propagation_enabled)
+    if is_front_session:
+        if tele_ctx is None:
+            print("[front→tele] unavailable (no sibling tele context)")
+        else:
+            mode_text = "ON" if state.front_tele_propagation_enabled else "OFF"
+            print(f"[front→tele] mode: {mode_text}")
 
     idx = n - 1 if start_at_last else 0
     redraw = True
@@ -1989,7 +2243,8 @@ def annotate_session(
             delete_start_idx=delete_start_idx,
             points_pixel=points_pixel,
         )
-        propagate_to_tele(entry_idx, points, point_ids)
+        if is_front_session and state.front_tele_propagation_enabled:
+            propagate_to_tele(entry_idx, points, point_ids)
         if _prune_manual_keyframes(state.id_manual_keyframes, state.frame_point_ids):
             state.sidecar_dirty = True
         state.id_last_latlon = build_id_last_latlon_from_gt(
@@ -2035,6 +2290,10 @@ def annotate_session(
         while True:
             entry = gt_data[idx]
             state.entry = entry
+            camera_name = Path(str(entry.get("images", ""))).parent.name
+            state.camera_distortion_coeffs = None
+            if camera_distortion_map:
+                state.camera_distortion_coeffs = camera_distortion_map.get(camera_name)
             state.current_idx = idx
             if last_reported_idx != idx:
                 print(
@@ -2068,6 +2327,7 @@ def annotate_session(
                     state.cam_w_orig,
                     state.cam_h_orig,
                     entry=entry,
+                    distortion_coeffs=state.camera_distortion_coeffs,
                 )
                 if normalized_changed:
                     state.dirty = True
@@ -2086,6 +2346,20 @@ def annotate_session(
                     scene_label=scene_label,
                     points_pixel=state.points_pixel,
                     cam_drag_idx=state.cam_drag_idx,
+                    camera_distortion_map=camera_distortion_map,
+                    front_tele_status=(
+                        (
+                            "ON" if state.front_tele_propagation_enabled else "OFF"
+                        )
+                        if tele_ctx is not None
+                        else "N/A"
+                        if is_front_session
+                        else None
+                    ),
+                    sat_preview_status=(
+                        f"{'ON' if state.sat_preview_enabled else 'OFF'}"
+                        f"(z{state.default_sat_zoom})"
+                    ),
                 )
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
@@ -2353,6 +2627,35 @@ def annotate_session(
                     state.zoom += 1
                     redraw = True
 
+            elif _key_matches(key, KEY_TOGGLE_SAT_PREVIEW):  # z : toggle satellite preview
+                state.sat_preview_enabled = not state.sat_preview_enabled
+                mode_text = "ON" if state.sat_preview_enabled else "OFF"
+                print(
+                    f"[sat-preview] mode: {mode_text} "
+                    f"(zoom={state.default_sat_zoom})"
+                )
+                if not state.sat_preview_enabled and state.sat_preview_visible:
+                    try:
+                        cv2.destroyWindow(state.sat_preview_window_name)
+                    except cv2.error:
+                        pass
+                    state.sat_preview_visible = False
+                    state.sat_preview_last_center = None
+                redraw = True
+
+            elif _key_matches(key, KEY_TOGGLE_PROPAGATION):  # t : toggle front→tele propagation
+                if not is_front_session:
+                    print("[front→tele] toggle ignored (not front camera session)")
+                elif tele_ctx is None:
+                    print("[front→tele] toggle ignored (tele context unavailable)")
+                else:
+                    state.front_tele_propagation_enabled = (
+                        not state.front_tele_propagation_enabled
+                    )
+                    mode_text = "ON" if state.front_tele_propagation_enabled else "OFF"
+                    print(f"[front→tele] mode: {mode_text}")
+                    redraw = True
+
             elif _key_matches(key, KEY_NEXT_SCENE):  # ] : next scene/folder
                 persist_current_entry(idx)
                 nav_action = "next"
@@ -2378,6 +2681,11 @@ def annotate_session(
         if state.sidecar_dirty:
             persist_sidecar()
         cv2.destroyWindow(win_name)
+        if state.sat_preview_visible:
+            try:
+                cv2.destroyWindow(state.sat_preview_window_name)
+            except cv2.error:
+                pass
         _tile_cache.clear()
 
     plane_path = get_plane_path(gt_path)
@@ -2406,6 +2714,15 @@ def parse_args() -> argparse.Namespace:
         help="Root directory of sample images (default: data/icn/samples).",
     )
     parser.add_argument(
+        "--cam-intrinsic-yaml",
+        default=DEFAULT_CAM_INTRINSIC_YAML,
+        help=(
+            "Path to cam_intrinsic.yaml used to load distortion coefficients "
+            "for FOV edge rendering "
+            f"(default: {DEFAULT_CAM_INTRINSIC_YAML})."
+        ),
+    )
+    parser.add_argument(
         "--width", type=int, default=800,
         help="Base display width in pixels before 1.5x scaling (default: 800).",
     )
@@ -2426,14 +2743,49 @@ def parse_args() -> argparse.Namespace:
             "terminal (default: enabled)."
         ),
     )
+    parser.add_argument(
+        "--front-tele-propagation",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable front→tele label propagation. "
+            "Default is OFF; use --front-tele-propagation to start ON."
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     samples_root = Path(args.samples_root).resolve()
+    cam_intrinsic_yaml = Path(args.cam_intrinsic_yaml).expanduser().resolve()
     scaled_width = max(1, int(round(args.width * DISPLAY_SCALE)))
     scaled_map_height = max(1, int(round(args.map_height * DISPLAY_SCALE)))
+    camera_distortion_map: Dict[str, np.ndarray] = {}
+
+    if cam_intrinsic_yaml.exists():
+        try:
+            camera_distortion_map = load_camera_distortion_map(cam_intrinsic_yaml)
+            if camera_distortion_map:
+                print(
+                    f"Loaded camera distortion for {len(camera_distortion_map)} cameras "
+                    f"from: {cam_intrinsic_yaml}"
+                )
+            else:
+                print(
+                    f"[warn] cam_int_distortion not found or empty in: {cam_intrinsic_yaml} "
+                    "(FOV edges will use pinhole rays)"
+                )
+        except Exception as exc:
+            print(
+                f"[warn] failed to load distortion YAML ({cam_intrinsic_yaml}): {exc} "
+                "(FOV edges will use pinhole rays)"
+            )
+    else:
+        print(
+            f"[warn] cam_intrinsic YAML not found: {cam_intrinsic_yaml} "
+            "(FOV edges will use pinhole rays)"
+        )
 
     if args.gt_json:
         gt_jsons = [Path(args.gt_json).resolve()]
@@ -2467,6 +2819,8 @@ def main() -> int:
                 zoom=args.zoom,
                 window_on_terminal_monitor=args.window_on_terminal_monitor,
                 start_at_last=start_at_last,
+                camera_distortion_map=camera_distortion_map,
+                front_tele_propagation_enabled=args.front_tele_propagation,
             )
         except KeyboardInterrupt:
             print("\n[Interrupted]")

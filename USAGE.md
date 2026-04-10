@@ -201,20 +201,33 @@ python visualize_ego_pose.py \
 
 ## 5. `annotate_planes.py` — Ground Plane 어노테이션
 
-인터랙티브 GUI로 위성사진에서 마우스 클릭으로 `planes_latlon` 좌표를 어노테이션.
+인터랙티브 GUI로 위성사진에서 마우스 클릭으로 `planes_latlon` 좌표를 어노테이션합니다.
 결과는 `gt_meta_plane.json`에 저장되며 **원본 `gt_meta.json`은 변경되지 않음**.
-삭제 전파/복원 방지 상태는 `gt_meta_plane_state.json`에 저장됨.
+삭제 전파/복원 방지 상태는 `gt_meta_plane_state.json`에 저장됩니다.
+
+추가로 다음이 반영되어 있습니다.
+- 이미지 투영(`project_to_camera`)은 왜곡 계수(`cam_int_distortion`)를 사용합니다.
+- 위성 패널의 FOV 경계선도 왜곡 계수 기반 ray로 계산합니다.
+- `front→tele` 전이는 기본 OFF이며, 옵션/단축키로 켜고 끌 수 있습니다.
+- 위성 미리보기 창은 `z` 키로 ON/OFF 토글합니다.
 
 ```bash
 # 단일 파일 (카메라별로 실행)
 python annotate_planes.py \
   --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
-  --samples-root data/icn/samples
+  --samples-root data/icn/samples \
+  --cam-intrinsic-yaml /Users/albert/data/icn/ego/cam_intrinsic.yaml
 
 # 전체 재귀 처리 (세션을 순서대로 진행)
 python annotate_planes.py \
   --gt-root    data/icn/annos/dcv \
   --samples-root data/icn/samples
+
+# front→tele 전이를 켠 상태로 시작
+python annotate_planes.py \
+  --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
+  --samples-root data/icn/samples \
+  --front-tele-propagation
 ```
 
 | 옵션 | 기본값 | 설명 |
@@ -222,9 +235,11 @@ python annotate_planes.py \
 | `--gt-json` | *(필수)* | 단일 `gt_meta.json` 경로 |
 | `--gt-root` | *(필수)* | 재귀 탐색 루트 (`--gt-json`과 택1) |
 | `--samples-root` | `data/icn/samples` | 카메라 이미지 루트 |
+| `--cam-intrinsic-yaml` | `/Users/albert/data/icn/ego/cam_intrinsic.yaml` | 왜곡 계수(`cam_int_distortion`)를 읽을 YAML 경로 |
 | `--width` | `800` | 창 너비 (px) |
 | `--map-height` | `400` | 위성사진 높이 (px) |
 | `--zoom` | `18` | 위성사진 줌 레벨 |
+| `--front-tele-propagation` / `--no-front-tele-propagation` | `OFF` | front 라벨의 tele 전이 초기 상태 |
 
 ### 창 레이아웃
 
@@ -248,7 +263,10 @@ python annotate_planes.py \
 |------|------|
 | 위성사진 **클릭** | 녹색 포인트 추가 |
 | **Shift** + 클릭 | 가장 가까운 포인트 드래그 시작 |
-| **Ctrl** + 클릭 | 가장 가까운 포인트 삭제 |
+| **Ctrl** + 클릭 | 가장 가까운 포인트 삭제 (현재+이후 프레임 전파 삭제) |
+| **Ctrl+Shift** + 클릭 | 가장 가까운 포인트 삭제 (현재 프레임만) |
+| 위성사진 **우클릭** | 가장 가까운 포인트 삭제 (현재+이후 프레임 전파, macOS 친화) |
+| **Shift** + 위성사진 우클릭 | 가장 가까운 포인트 삭제 (현재 프레임만) |
 
 ### 키보드 단축키
 
@@ -256,7 +274,27 @@ python annotate_planes.py \
 |----|------|
 | `n` 또는 `→` | 다음 엔트리 (자동 저장) |
 | `p` 또는 `←` | 이전 엔트리 (자동 저장) |
+| `↑` | 10프레임 앞으로 이동 (자동 저장) |
+| `↓` | 10프레임 뒤로 이동 (자동 저장) |
+| `]` | 다음 scene/folder로 이동 |
+| `[` | 이전 scene/folder로 이동 |
+| `+` / `-` | 위성 줌 인/아웃 |
+| `z` | 위성 미리보기 창 ON/OFF 토글 (기본 OFF) |
+| `t` | front session에서만 `front→tele` 전이 ON/OFF 토글 |
 | `q` 또는 `Esc` | 종료 (자동 저장) |
+
+### 전이/미리보기 동작
+
+- `front→tele` 전이:
+  - 기본값 OFF
+  - ON일 때만 front 저장 시 timestamp 매칭된 tele 프레임으로 라벨이 전이됨
+  - `tele` 또는 기타 카메라 세션에서는 전이되지 않음
+- 위성 미리보기:
+  - `z`를 눌러 ON으로 만들면, 위성 패널 위 마우스 위치를 기준으로 별도 창 표시
+  - 미리보기 줌은 세션 시작 `--zoom` 값을 사용
+- 삭제 동작:
+  - `Ctrl+클릭` / 우클릭: 현재 프레임 + 이후 프레임에서 해당 ID 제거
+  - `Ctrl+Shift+클릭` 또는 `Shift+우클릭`: 현재 프레임에서만 제거 (이후 프레임 유지)
 
 ### 저장 동작
 
