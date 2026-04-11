@@ -206,6 +206,7 @@ python visualize_ego_pose.py \
 삭제 전파/복원 방지 상태는 `gt_meta_plane_state.json`에 저장됩니다.
 
 추가로 다음이 반영되어 있습니다.
+- `--mode label`(기본) / `--mode viz`(읽기 전용 경량 확인) / `--mode save`(viz 화면 JPG 배치 저장) 지원
 - 이미지 투영(`project_to_camera`)은 왜곡 계수(`cam_int_distortion`)를 사용합니다.
 - 위성 패널의 FOV 경계선도 왜곡 계수 기반 ray로 계산합니다.
 - `front→tele` 전이는 기본 OFF이며, 옵션/단축키로 켜고 끌 수 있습니다.
@@ -228,6 +229,19 @@ python annotate_planes.py \
   --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
   --samples-root data/icn/samples \
   --front-tele-propagation
+
+# 결과 확인 전용 경량 모드 (read-only)
+python annotate_planes.py \
+  --gt-json    data/icn/annos/dcv/251126/_20251126_152732_20hz/front/gt_meta.json \
+  --samples-root data/icn/samples \
+  --mode viz
+
+# viz와 동일한 화면을 JPG로 배치 저장 (GUI 없음)
+python annotate_planes.py \
+  --gt-root    data/icn/annos/dcv \
+  --samples-root data/icn/samples \
+  --mode save \
+  --out-dir output/plane_viz
 ```
 
 | 옵션 | 기본값 | 설명 |
@@ -239,6 +253,8 @@ python annotate_planes.py \
 | `--width` | `800` | 창 너비 (px) |
 | `--map-height` | `400` | 위성사진 높이 (px) |
 | `--zoom` | `18` | 위성사진 줌 레벨 |
+| `--mode` | `label` | 실행 모드 (`label`: 전체 라벨링, `viz`: 읽기 전용 경량 확인, `save`: viz 화면 JPG 배치 저장) |
+| `--out-dir` | *(선택)* | `save` 모드 출력 루트 (`save` 모드에서는 필수) |
 | `--front-tele-propagation` / `--no-front-tele-propagation` | `OFF` | front 라벨의 tele 전이 초기 상태 |
 
 ### 창 레이아웃
@@ -257,7 +273,7 @@ python annotate_planes.py \
 └──────────────────────────────────┘
 ```
 
-### 마우스 조작
+### 마우스 조작 (`--mode label` 전용)
 
 | 조작 | 동작 |
 |------|------|
@@ -269,6 +285,8 @@ python annotate_planes.py \
 | **Shift** + 위성사진 우클릭 | 가장 가까운 포인트 삭제 (현재 프레임만) |
 
 ### 키보드 단축키
+
+`--mode label`:
 
 | 키 | 동작 |
 |----|------|
@@ -283,7 +301,29 @@ python annotate_planes.py \
 | `t` | front session에서만 `front→tele` 전이 ON/OFF 토글 |
 | `q` 또는 `Esc` | 종료 (자동 저장) |
 
-### 전이/미리보기 동작
+`--mode viz`:
+
+| 키 | 동작 |
+|----|------|
+| `n` 또는 `→` | 다음 엔트리 |
+| `p` 또는 `←` | 이전 엔트리 |
+| `↑` | 10프레임 앞으로 이동 |
+| `↓` | 10프레임 뒤로 이동 |
+| `]` | 다음 scene/folder로 이동 |
+| `[` | 이전 scene/folder로 이동 |
+| `+` / `-` | 위성 줌 인/아웃 |
+| `q` 또는 `Esc` | 종료 |
+
+`viz` 모드에서는 마우스 편집, `z`(위성 미리보기), `t`(front→tele 토글)가 비활성화되며 포인트 ID 텍스트는 숨김 처리됩니다.
+
+`--mode save`:
+
+- GUI를 띄우지 않고 프레임 전체를 배치 처리해 JPG 저장
+- 렌더는 `viz`와 동일한 읽기 전용 화면(상태바+카메라+위성, 포인트 ID 숨김)
+- 출력 경로: `{out-dir}/{date}/{scene}/{camera}/{timestamp}.jpg`
+- 기존 파일이 있으면 덮어쓰기
+
+### 전이/미리보기 동작 (`--mode label`)
 
 - `front→tele` 전이:
   - 기본값 OFF
@@ -298,10 +338,16 @@ python annotate_planes.py \
 
 ### 저장 동작
 
-- 클릭·드래그·삭제 즉시 `gt_meta_plane.json`에 저장
-- ID 상태(`next_plane_id`, 삭제 block interval, frame별 point id 매핑, 마지막 좌표)는 `gt_meta_plane_state.json`에 저장
-- 이미 `gt_meta_plane.json`이 존재하면 해당 파일에서 기존 어노테이션 불러옴
-- `gt_meta.json`은 절대 수정되지 않음
+- `label` 모드:
+  - 클릭·드래그·삭제 즉시 `gt_meta_plane.json`에 저장
+  - ID 상태(`next_plane_id`, 삭제 block interval, frame별 point id 매핑, 마지막 좌표)는 `gt_meta_plane_state.json`에 저장
+  - 이미 `gt_meta_plane.json`이 존재하면 해당 파일에서 기존 어노테이션 불러옴
+  - `gt_meta.json`은 절대 수정되지 않음
+- `viz` 모드:
+  - `gt_meta_plane.json` / `gt_meta_plane_state.json`을 **수정하지 않음** (read-only)
+- `save` 모드:
+  - `gt_meta_plane.json` / `gt_meta_plane_state.json`을 **수정하지 않음**
+  - 렌더 결과만 `--out-dir`에 JPG로 저장
 
 ### 출력 포맷 (`gt_meta_plane.json` 추가 필드)
 

@@ -8,6 +8,9 @@ When moving to next frame, points are carried forward and out-of-view points
 for the next satellite panel are removed.
 
 Controls:
+  --mode label (default)            Full interactive labeling workflow
+  --mode viz                        Read-only lightweight viewer
+  --mode save                       Batch-save viz-style JPGs (no GUI)
   Left-click          (satellite)  Add green annotation point
   Shift + Left-click  (satellite)  Drag nearest point to new position
   Ctrl + Left-click   (satellite)  Delete nearest point (+future frames)
@@ -1228,6 +1231,8 @@ def render_frame(
     camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
     front_tele_status: Optional[str] = None,
     sat_preview_status: Optional[str] = None,
+    mode: str = "label",
+    show_point_ids: bool = True,
 ) -> np.ndarray:
     lat0, lon0 = entry["pose"][0], entry["pose"][1]
     img_rel = entry["images"]
@@ -1285,11 +1290,12 @@ def render_frame(
             color = COLOR_DRAG if is_dragging else COLOR_POINT
             label = str(point_ids[i]) if point_ids and i < len(point_ids) else str(i)
             cv2.circle(cam_panel, (u_scaled, v_scaled), POINT_RADIUS, color, -1)
-            cv2.putText(
-                cam_panel, label,
-                (u_scaled + POINT_RADIUS + 2, v_scaled + 5),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
-            )
+            if show_point_ids:
+                cv2.putText(
+                    cam_panel, label,
+                    (u_scaled + POINT_RADIUS + 2, v_scaled + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+                )
 
     # --- Satellite map panel ---
     sat_bgr = get_satellite_bgr(lat0, lon0, width, map_height, zoom)
@@ -1354,29 +1360,40 @@ def render_frame(
         color = COLOR_DRAG if i == drag_idx else COLOR_POINT
         label = str(point_ids[i]) if point_ids and i < len(point_ids) else str(i)
         cv2.circle(sat_bgr, px, POINT_RADIUS, color, -1)
-        cv2.putText(
-            sat_bgr, label,
-            (px[0] + POINT_RADIUS + 2, px[1] + 5),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
-        )
+        if show_point_ids:
+            cv2.putText(
+                sat_bgr, label,
+                (px[0] + POINT_RADIUS + 2, px[1] + 5),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+            )
 
     # --- Status bar ---
     status_bar = np.full((STATUS_HEIGHT, width, 3), STATUS_BG, dtype=np.uint8)
-    status_text = (
-        f"Scene: {scene_label}  |  "
-        f"Entry: {global_idx + 1}/{total_entries}  |  "
-        f"Zoom: {zoom}  |  "
-        f"Points: {len(points)}  |  "
-        f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom"
-    )
-    if front_tele_status is not None:
-        status_text += f"  [t] front→tele: {front_tele_status}"
-    if sat_preview_status is not None:
-        status_text += f"  [z] sat-preview: {sat_preview_status}"
-    status_text += (
-        "  |  click=add  shift+click=drag  ctrl=del+future  "
-        "ctrl+shift=del-current  right-click=del+future"
-    )
+    if mode == "viz":
+        status_text = (
+            f"Scene: {scene_label}  |  "
+            f"Entry: {global_idx + 1}/{total_entries}  |  "
+            f"Zoom: {zoom}  |  "
+            f"Points: {len(points)}  |  "
+            "Mode: VIZ (read-only)  |  "
+            f"[n]ext  [p]rev  [↑]/[↓] ±{FRAME_JUMP}  []] next-scene  [[] prev-scene  [q]uit  [+]/[-] zoom"
+        )
+    else:
+        status_text = (
+            f"Scene: {scene_label}  |  "
+            f"Entry: {global_idx + 1}/{total_entries}  |  "
+            f"Zoom: {zoom}  |  "
+            f"Points: {len(points)}  |  "
+            f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom"
+        )
+        if front_tele_status is not None:
+            status_text += f"  [t] front→tele: {front_tele_status}"
+        if sat_preview_status is not None:
+            status_text += f"  [z] sat-preview: {sat_preview_status}"
+        status_text += (
+            "  |  click=add  shift+click=drag  ctrl=del+future  "
+            "ctrl+shift=del-current  right-click=del+future"
+        )
     cv2.putText(
         status_bar, status_text,
         (6, STATUS_HEIGHT - 7),
@@ -1764,6 +1781,149 @@ def make_mouse_callback(state: AnnotatorState):
 
 
 # ---------------------------------------------------------------------------
+# Save-mode batch rendering
+# ---------------------------------------------------------------------------
+
+def save_session_images(
+    gt_path: Path,
+    samples_root: Path,
+    out_dir: Path,
+    width: int,
+    map_height: int,
+    zoom: int,
+    camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
+) -> Tuple[int, int]:
+    """Batch-save viz-style frames as JPG without opening the GUI."""
+    _tile_cache.clear()
+
+    gt_data = load_gt_data(gt_path)
+    (
+        _loaded_next_id,
+        id_block_intervals,
+        _loaded_id_last_latlon,
+        stored_frame_point_ids,
+        _loaded_manual_keyframes,
+    ) = load_plane_state(gt_path)
+    _ids_changed, frame_point_ids, _boot_next_id = bootstrap_frame_point_ids(
+        gt_data, state_frame_point_ids=stored_frame_point_ids
+    )
+
+    n = len(gt_data)
+    if n == 0:
+        print(f"[warn] empty gt file: {gt_path}")
+        return 0, 0
+
+    scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
+    print(f"  saving {n} frame(s) → {scene_label}")
+    saved = 0
+    errors = 0
+
+    for idx, entry in enumerate(gt_data):
+        image_rel = entry.get("images")
+        if not isinstance(image_rel, str) or not image_rel:
+            print(f"  [warn] invalid image path at frame {idx + 1}/{n}")
+            errors += 1
+            continue
+
+        points = _normalize_latlon_points(entry.get("planes_latlon", []))
+        raw_ids = frame_point_ids[idx] if idx < len(frame_point_ids) else []
+        point_ids = _normalize_point_ids(raw_ids, expected_len=len(points))
+        if point_ids is None:
+            # IDs are hidden in save mode; keep stable placeholder IDs only to
+            # satisfy render-time indexing without mutating source files.
+            point_ids = [i + 1 for i in range(len(points))]
+
+        raw_pixels = entry.get("planes_pixel", [])
+        points_pixel: List[Optional[Tuple[int, int]]] = []
+        for j in range(len(points)):
+            uv = raw_pixels[j] if isinstance(raw_pixels, list) and j < len(raw_pixels) else None
+            if uv is None:
+                points_pixel.append(None)
+                continue
+            try:
+                points_pixel.append((int(uv[0]), int(uv[1])))
+            except (TypeError, ValueError, IndexError):
+                points_pixel.append(None)
+
+        filtered_points: List[LatLon] = []
+        filtered_ids: List[PlaneId] = []
+        filtered_pixels: List[Optional[Tuple[int, int]]] = []
+        for i, (point, plane_id) in enumerate(zip(points, point_ids)):
+            if _is_id_blocked(id_block_intervals, plane_id, idx):
+                continue
+            filtered_points.append(point)
+            filtered_ids.append(plane_id)
+            filtered_pixels.append(points_pixel[i] if i < len(points_pixel) else None)
+
+        img_w_orig = width
+        img_h_orig = max(1, int(width * 9 / 16))
+        img_path = samples_root / image_rel
+        if img_path.exists():
+            tmp = cv2.imread(str(img_path))
+            if tmp is not None:
+                h_orig, w_orig = tmp.shape[:2]
+                img_w_orig = w_orig
+                img_h_orig = h_orig
+
+        distortion_coeffs: Optional[np.ndarray] = None
+        if camera_distortion_map:
+            cam_name = Path(image_rel).parent.name
+            distortion_coeffs = camera_distortion_map.get(cam_name)
+
+        filtered_pixels, _ = _normalize_points_pixel(
+            filtered_points,
+            filtered_pixels,
+            img_w_orig,
+            img_h_orig,
+            entry=entry,
+            distortion_coeffs=distortion_coeffs,
+        )
+
+        try:
+            frame = render_frame(
+                entry=entry,
+                points=filtered_points,
+                point_ids=filtered_ids,
+                samples_root=samples_root,
+                width=width,
+                map_height=map_height,
+                zoom=zoom,
+                drag_idx=None,
+                total_entries=n,
+                global_idx=idx,
+                scene_label=scene_label,
+                points_pixel=filtered_pixels,
+                cam_drag_idx=None,
+                camera_distortion_map=camera_distortion_map,
+                front_tele_status=None,
+                sat_preview_status=None,
+                mode="viz",
+                show_point_ids=False,
+            )
+        except Exception as exc:
+            print(f"  [error] render failed at frame {idx + 1}/{n}: {exc}")
+            errors += 1
+            continue
+
+        out_path = out_dir / Path(image_rel)
+        if out_path.suffix.lower() != ".jpg":
+            out_path = out_path.with_suffix(".jpg")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ok = cv2.imwrite(str(out_path), frame)
+        if not ok:
+            print(f"  [error] save failed: {out_path}")
+            errors += 1
+            continue
+        saved += 1
+
+    _tile_cache.clear()
+    print(f"  saved {saved}/{n} image(s) to: {out_dir}")
+    if errors:
+        print(f"  [warn] {errors} frame(s) failed")
+    return saved, errors
+
+
+# ---------------------------------------------------------------------------
 # Main annotation loop
 # ---------------------------------------------------------------------------
 
@@ -1777,8 +1937,14 @@ def annotate_session(
     start_at_last: bool = False,
     camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
     front_tele_propagation_enabled: bool = False,
+    mode: str = "label",
 ) -> str:
     """Run an annotation session. Returns "next", "prev", or "exit"."""
+    mode = str(mode).lower()
+    if mode not in {"label", "viz"}:
+        raise ValueError(f"unsupported mode: {mode}")
+    is_viz_mode = mode == "viz"
+
     # Keep tile cache scoped to one scene/folder session.
     _tile_cache.clear()
 
@@ -1808,16 +1974,17 @@ def annotate_session(
     )
     _prune_manual_keyframes(id_manual_keyframes, frame_point_ids)
 
-    if ids_changed:
+    if ids_changed and not is_viz_mode:
         _write_gt_data(gt_data, gt_path)
-    save_plane_state(
-        gt_path=gt_path,
-        next_plane_id=next_plane_id,
-        id_block_intervals=id_block_intervals,
-        id_last_latlon=id_last_latlon,
-        frame_point_ids=frame_point_ids,
-        id_manual_keyframes=id_manual_keyframes,
-    )
+    if not is_viz_mode:
+        save_plane_state(
+            gt_path=gt_path,
+            next_plane_id=next_plane_id,
+            id_block_intervals=id_block_intervals,
+            id_last_latlon=id_last_latlon,
+            frame_point_ids=frame_point_ids,
+            id_manual_keyframes=id_manual_keyframes,
+        )
 
     is_front_session = gt_path.parent.name == "front"
 
@@ -1825,7 +1992,7 @@ def annotate_session(
     # When annotating a "front" session, mirror labels to the matching tele
     # frame (timestamp-matched, ±TELE_PROPAGATION_TOL_NS).
     tele_ctx: Optional[TeleContext] = None
-    if is_front_session:
+    if is_front_session and not is_viz_mode:
         tele_gt_path = gt_path.parent.parent / "tele" / gt_path.name
         if tele_gt_path.exists():
             try:
@@ -1893,9 +2060,13 @@ def annotate_session(
     state.id_last_latlon = id_last_latlon
     state.frame_point_ids = frame_point_ids
     state.id_manual_keyframes = id_manual_keyframes
-    state.front_tele_propagation_enabled = bool(front_tele_propagation_enabled)
+    state.front_tele_propagation_enabled = bool(
+        front_tele_propagation_enabled and not is_viz_mode
+    )
     if is_front_session:
-        if tele_ctx is None:
+        if is_viz_mode:
+            print("[front→tele] disabled in viz mode (read-only)")
+        elif tele_ctx is None:
             print("[front→tele] unavailable (no sibling tele context)")
         else:
             mode_text = "ON" if state.front_tele_propagation_enabled else "OFF"
@@ -1912,6 +2083,9 @@ def annotate_session(
         return [(p[0], p[1]) for p in raw]
 
     def persist_sidecar() -> None:
+        if is_viz_mode:
+            state.sidecar_dirty = False
+            return
         save_plane_state(
             gt_path=gt_path,
             next_plane_id=state.next_plane_id,
@@ -2232,6 +2406,8 @@ def annotate_session(
         deleted_ids: Optional[List[PlaneId]] = None,
         delete_start_idx: Optional[int] = None,
     ) -> None:
+        if is_viz_mode:
+            return
         save_points(
             gt_data=gt_data,
             frame_point_ids=state.frame_point_ids,
@@ -2255,6 +2431,9 @@ def annotate_session(
         persist_sidecar()
 
     def persist_current_entry(entry_idx: int) -> None:
+        if is_viz_mode:
+            state.deleted_ids.clear()
+            return
         deleted_ids = list(state.deleted_ids) if state.deleted_ids else None
         persist_entry(
             entry_idx=entry_idx,
@@ -2266,25 +2445,32 @@ def annotate_session(
         )
         state.deleted_ids.clear()
 
-    state.points = load_points(idx)
-    state.point_ids = load_point_ids(idx)
-    state.points_pixel = load_points_pixel(idx)
-    state.points, state.point_ids, state.points_pixel, initial_filtered = filter_blocked_points(
-        frame_idx=idx,
-        points=state.points,
-        point_ids=state.point_ids,
-        points_pixel=state.points_pixel,
-    )
-    if initial_filtered:
-        persist_entry(
-            entry_idx=idx,
-            points=state.points,
-            point_ids=state.point_ids,
-            points_pixel=state.points_pixel,
+    def load_frame_snapshot(
+        frame_idx: int,
+    ) -> Tuple[List[LatLon], List[PlaneId], List[Optional[Tuple[int, int]]]]:
+        frame_points = load_points(frame_idx)
+        frame_ids = load_point_ids(frame_idx)
+        frame_pixels = load_points_pixel(frame_idx)
+        frame_points, frame_ids, frame_pixels, filtered = filter_blocked_points(
+            frame_idx=frame_idx,
+            points=frame_points,
+            point_ids=frame_ids,
+            points_pixel=frame_pixels,
         )
+        if filtered and not is_viz_mode:
+            persist_entry(
+                entry_idx=frame_idx,
+                points=frame_points,
+                point_ids=frame_ids,
+                points_pixel=frame_pixels,
+            )
+        return frame_points, frame_ids, frame_pixels
+
+    state.points, state.point_ids, state.points_pixel = load_frame_snapshot(idx)
     state.current_idx = idx
 
-    cv2.setMouseCallback(win_name, make_mouse_callback(state))
+    if not is_viz_mode:
+        cv2.setMouseCallback(win_name, make_mouse_callback(state))
 
     try:
         while True:
@@ -2329,7 +2515,7 @@ def annotate_session(
                     entry=entry,
                     distortion_coeffs=state.camera_distortion_coeffs,
                 )
-                if normalized_changed:
+                if normalized_changed and not is_viz_mode:
                     state.dirty = True
 
                 frame = render_frame(
@@ -2355,23 +2541,30 @@ def annotate_session(
                         else "N/A"
                         if is_front_session
                         else None
-                    ),
+                    ) if not is_viz_mode else None,
                     sat_preview_status=(
                         f"{'ON' if state.sat_preview_enabled else 'OFF'}"
                         f"(z{state.default_sat_zoom})"
-                    ),
+                    ) if not is_viz_mode else None,
+                    mode=mode,
+                    show_point_ids=not is_viz_mode,
                 )
                 cv2.resizeWindow(win_name, width, frame.shape[0])
                 cv2.imshow(win_name, frame)
 
-                if state.dirty and state.drag_idx is None and state.cam_drag_idx is None:
+                if (
+                    not is_viz_mode
+                    and state.dirty
+                    and state.drag_idx is None
+                    and state.cam_drag_idx is None
+                ):
                     persist_current_entry(idx)
                     state.dirty = False
 
                 redraw = False
 
             key = cv2.waitKeyEx(30)
-            if state.pending_interp_id is not None:
+            if not is_viz_mode and state.pending_interp_id is not None:
                 if apply_pending_interpolation(idx):
                     state.dirty = True
                 redraw = True
@@ -2379,81 +2572,87 @@ def annotate_session(
             if _key_matches(key, KEY_NEXT):  # n or Right-arrow
                 persist_current_entry(idx)
                 if idx < n - 1:
-                    next_idx = idx + 1
-                    next_entry = gt_data[next_idx]
-                    next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
-                    carried_pairs = _filter_points_with_ids_in_sat_view(
-                        points=state.points,
-                        point_ids=state.point_ids,
-                        center_lat=next_lat0,
-                        center_lon=next_lon0,
-                        zoom=state.zoom,
-                        width=width,
-                        sat_h=map_height,
-                    )
-                    carried_pairs = [
-                        (point, plane_id)
-                        for point, plane_id in carried_pairs
-                        if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
-                    ]
-                    existing_points = load_points(next_idx)
-                    existing_ids = load_point_ids(next_idx)
-                    existing_pixels = load_points_pixel(next_idx)
-                    (
-                        existing_points,
-                        existing_ids,
-                        existing_pixels,
-                        existing_filtered,
-                    ) = filter_blocked_points(
-                        frame_idx=next_idx,
-                        points=existing_points,
-                        point_ids=existing_ids,
-                        points_pixel=existing_pixels,
-                    )
-                    if existing_filtered:
-                        persist_entry(
-                            entry_idx=next_idx,
+                    if is_viz_mode:
+                        idx += 1
+                        state.points, state.point_ids, state.points_pixel = (
+                            load_frame_snapshot(idx)
+                        )
+                    else:
+                        next_idx = idx + 1
+                        next_entry = gt_data[next_idx]
+                        next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
+                        carried_pairs = _filter_points_with_ids_in_sat_view(
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            center_lat=next_lat0,
+                            center_lon=next_lon0,
+                            zoom=state.zoom,
+                            width=width,
+                            sat_h=map_height,
+                        )
+                        carried_pairs = [
+                            (point, plane_id)
+                            for point, plane_id in carried_pairs
+                            if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
+                        ]
+                        existing_points = load_points(next_idx)
+                        existing_ids = load_point_ids(next_idx)
+                        existing_pixels = load_points_pixel(next_idx)
+                        (
+                            existing_points,
+                            existing_ids,
+                            existing_pixels,
+                            existing_filtered,
+                        ) = filter_blocked_points(
+                            frame_idx=next_idx,
                             points=existing_points,
                             point_ids=existing_ids,
                             points_pixel=existing_pixels,
                         )
+                        if existing_filtered:
+                            persist_entry(
+                                entry_idx=next_idx,
+                                points=existing_points,
+                                point_ids=existing_ids,
+                                points_pixel=existing_pixels,
+                            )
 
-                    if existing_points:
-                        merged_points = list(existing_points)
-                        merged_ids = list(existing_ids)
-                        merged_points_pixel = list(existing_pixels)
-                        existing_id_set = set(merged_ids)
-                        merged_changed = False
-                        for point, plane_id in carried_pairs:
-                            if plane_id in existing_id_set:
-                                continue
-                            merged_points.append(point)
-                            merged_ids.append(plane_id)
-                            merged_points_pixel.append(None)
-                            existing_id_set.add(plane_id)
-                            merged_changed = True
-                        state.points = merged_points
-                        state.point_ids = merged_ids
-                        state.points_pixel = merged_points_pixel
-                        if merged_changed:
+                        if existing_points:
+                            merged_points = list(existing_points)
+                            merged_ids = list(existing_ids)
+                            merged_points_pixel = list(existing_pixels)
+                            existing_id_set = set(merged_ids)
+                            merged_changed = False
+                            for point, plane_id in carried_pairs:
+                                if plane_id in existing_id_set:
+                                    continue
+                                merged_points.append(point)
+                                merged_ids.append(plane_id)
+                                merged_points_pixel.append(None)
+                                existing_id_set.add(plane_id)
+                                merged_changed = True
+                            state.points = merged_points
+                            state.point_ids = merged_ids
+                            state.points_pixel = merged_points_pixel
+                            if merged_changed:
+                                persist_entry(
+                                    entry_idx=next_idx,
+                                    points=state.points,
+                                    point_ids=state.point_ids,
+                                    points_pixel=state.points_pixel,
+                                )
+                        else:
+                            state.points = [point for point, _ in carried_pairs]
+                            state.point_ids = [plane_id for _, plane_id in carried_pairs]
+                            # Reset pixel coords for new frame (recomputed via projection)
+                            state.points_pixel = [None] * len(state.points)
                             persist_entry(
                                 entry_idx=next_idx,
                                 points=state.points,
                                 point_ids=state.point_ids,
                                 points_pixel=state.points_pixel,
                             )
-                    else:
-                        state.points = [point for point, _ in carried_pairs]
-                        state.point_ids = [plane_id for _, plane_id in carried_pairs]
-                        # Reset pixel coords for new frame (recomputed via projection)
-                        state.points_pixel = [None] * len(state.points)
-                        persist_entry(
-                            entry_idx=next_idx,
-                            points=state.points,
-                            point_ids=state.point_ids,
-                            points_pixel=state.points_pixel,
-                        )
-                    idx = next_idx
+                        idx = next_idx
                     state.drag_idx = None
                     state.cam_drag_idx = None
                     state.dirty = False
@@ -2472,146 +2671,122 @@ def annotate_session(
                     break
                 if idx > 0:
                     idx -= 1
-                    state.points = load_points(idx)
-                    state.point_ids = load_point_ids(idx)
-                    state.points_pixel = load_points_pixel(idx)
-                    (
-                        state.points,
-                        state.point_ids,
-                        state.points_pixel,
-                        prev_filtered,
-                    ) = filter_blocked_points(
-                        frame_idx=idx,
-                        points=state.points,
-                        point_ids=state.point_ids,
-                        points_pixel=state.points_pixel,
+                    state.points, state.point_ids, state.points_pixel = (
+                        load_frame_snapshot(idx)
                     )
-                    if prev_filtered:
-                        persist_entry(
-                            entry_idx=idx,
-                            points=state.points,
-                            point_ids=state.point_ids,
-                            points_pixel=state.points_pixel,
-                        )
                     state.drag_idx = None
                     state.cam_drag_idx = None
                     state.dirty = False
                     redraw = True
 
             elif _key_matches(key, KEY_JUMP_FWD):
-                # Up-arrow : jump forward 10 frames (carry labels forward
-                # frame-by-frame so interpolation/propagation still applies).
+                # Up-arrow : jump forward 10 frames.
                 persist_current_entry(idx)
-                steps = min(FRAME_JUMP, n - 1 - idx)
-                for _ in range(steps):
-                    next_idx = idx + 1
-                    next_entry = gt_data[next_idx]
-                    next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
-                    carried_pairs = _filter_points_with_ids_in_sat_view(
-                        points=state.points,
-                        point_ids=state.point_ids,
-                        center_lat=next_lat0,
-                        center_lon=next_lon0,
-                        zoom=state.zoom,
-                        width=width,
-                        sat_h=map_height,
-                    )
-                    carried_pairs = [
-                        (point, plane_id)
-                        for point, plane_id in carried_pairs
-                        if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
-                    ]
-                    existing_points = load_points(next_idx)
-                    existing_ids = load_point_ids(next_idx)
-                    existing_pixels = load_points_pixel(next_idx)
-                    (
-                        existing_points,
-                        existing_ids,
-                        existing_pixels,
-                        existing_filtered,
-                    ) = filter_blocked_points(
-                        frame_idx=next_idx,
-                        points=existing_points,
-                        point_ids=existing_ids,
-                        points_pixel=existing_pixels,
-                    )
-                    if existing_filtered:
-                        persist_entry(
-                            entry_idx=next_idx,
+                if is_viz_mode:
+                    target_idx = min(n - 1, idx + FRAME_JUMP)
+                    if target_idx != idx:
+                        idx = target_idx
+                        state.points, state.point_ids, state.points_pixel = (
+                            load_frame_snapshot(idx)
+                        )
+                        state.drag_idx = None
+                        state.cam_drag_idx = None
+                        state.dirty = False
+                        redraw = True
+                else:
+                    # Label mode keeps existing semantics: carry labels forward
+                    # frame-by-frame so interpolation/propagation still applies.
+                    steps = min(FRAME_JUMP, n - 1 - idx)
+                    for _ in range(steps):
+                        next_idx = idx + 1
+                        next_entry = gt_data[next_idx]
+                        next_lat0, next_lon0 = next_entry["pose"][0], next_entry["pose"][1]
+                        carried_pairs = _filter_points_with_ids_in_sat_view(
+                            points=state.points,
+                            point_ids=state.point_ids,
+                            center_lat=next_lat0,
+                            center_lon=next_lon0,
+                            zoom=state.zoom,
+                            width=width,
+                            sat_h=map_height,
+                        )
+                        carried_pairs = [
+                            (point, plane_id)
+                            for point, plane_id in carried_pairs
+                            if not _is_id_blocked(state.id_block_intervals, plane_id, next_idx)
+                        ]
+                        existing_points = load_points(next_idx)
+                        existing_ids = load_point_ids(next_idx)
+                        existing_pixels = load_points_pixel(next_idx)
+                        (
+                            existing_points,
+                            existing_ids,
+                            existing_pixels,
+                            existing_filtered,
+                        ) = filter_blocked_points(
+                            frame_idx=next_idx,
                             points=existing_points,
                             point_ids=existing_ids,
                             points_pixel=existing_pixels,
                         )
+                        if existing_filtered:
+                            persist_entry(
+                                entry_idx=next_idx,
+                                points=existing_points,
+                                point_ids=existing_ids,
+                                points_pixel=existing_pixels,
+                            )
 
-                    if existing_points:
-                        merged_points = list(existing_points)
-                        merged_ids = list(existing_ids)
-                        merged_points_pixel = list(existing_pixels)
-                        existing_id_set = set(merged_ids)
-                        merged_changed = False
-                        for point, plane_id in carried_pairs:
-                            if plane_id in existing_id_set:
-                                continue
-                            merged_points.append(point)
-                            merged_ids.append(plane_id)
-                            merged_points_pixel.append(None)
-                            existing_id_set.add(plane_id)
-                            merged_changed = True
-                        state.points = merged_points
-                        state.point_ids = merged_ids
-                        state.points_pixel = merged_points_pixel
-                        if merged_changed:
+                        if existing_points:
+                            merged_points = list(existing_points)
+                            merged_ids = list(existing_ids)
+                            merged_points_pixel = list(existing_pixels)
+                            existing_id_set = set(merged_ids)
+                            merged_changed = False
+                            for point, plane_id in carried_pairs:
+                                if plane_id in existing_id_set:
+                                    continue
+                                merged_points.append(point)
+                                merged_ids.append(plane_id)
+                                merged_points_pixel.append(None)
+                                existing_id_set.add(plane_id)
+                                merged_changed = True
+                            state.points = merged_points
+                            state.point_ids = merged_ids
+                            state.points_pixel = merged_points_pixel
+                            if merged_changed:
+                                persist_entry(
+                                    entry_idx=next_idx,
+                                    points=state.points,
+                                    point_ids=state.point_ids,
+                                    points_pixel=state.points_pixel,
+                                )
+                        else:
+                            state.points = [point for point, _ in carried_pairs]
+                            state.point_ids = [plane_id for _, plane_id in carried_pairs]
+                            state.points_pixel = [None] * len(state.points)
                             persist_entry(
                                 entry_idx=next_idx,
                                 points=state.points,
                                 point_ids=state.point_ids,
                                 points_pixel=state.points_pixel,
                             )
-                    else:
-                        state.points = [point for point, _ in carried_pairs]
-                        state.point_ids = [plane_id for _, plane_id in carried_pairs]
-                        state.points_pixel = [None] * len(state.points)
-                        persist_entry(
-                            entry_idx=next_idx,
-                            points=state.points,
-                            point_ids=state.point_ids,
-                            points_pixel=state.points_pixel,
-                        )
-                    idx = next_idx
-                if steps > 0:
-                    state.drag_idx = None
-                    state.cam_drag_idx = None
-                    state.dirty = False
-                    redraw = True
+                        idx = next_idx
+                    if steps > 0:
+                        state.drag_idx = None
+                        state.cam_drag_idx = None
+                        state.dirty = False
+                        redraw = True
 
             elif _key_matches(key, KEY_JUMP_BACK):
-                # Down-arrow : jump back 10 frames (load target frame's saved
-                # labels; no carry-forward, matching KEY_PREV semantics).
+                # Down-arrow : jump back 10 frames.
                 persist_current_entry(idx)
                 target_idx = max(0, idx - FRAME_JUMP)
                 if target_idx != idx:
                     idx = target_idx
-                    state.points = load_points(idx)
-                    state.point_ids = load_point_ids(idx)
-                    state.points_pixel = load_points_pixel(idx)
-                    (
-                        state.points,
-                        state.point_ids,
-                        state.points_pixel,
-                        jump_filtered,
-                    ) = filter_blocked_points(
-                        frame_idx=idx,
-                        points=state.points,
-                        point_ids=state.point_ids,
-                        points_pixel=state.points_pixel,
+                    state.points, state.point_ids, state.points_pixel = (
+                        load_frame_snapshot(idx)
                     )
-                    if jump_filtered:
-                        persist_entry(
-                            entry_idx=idx,
-                            points=state.points,
-                            point_ids=state.point_ids,
-                            points_pixel=state.points_pixel,
-                        )
                     state.drag_idx = None
                     state.cam_drag_idx = None
                     state.dirty = False
@@ -2628,33 +2803,35 @@ def annotate_session(
                     redraw = True
 
             elif _key_matches(key, KEY_TOGGLE_SAT_PREVIEW):  # z : toggle satellite preview
-                state.sat_preview_enabled = not state.sat_preview_enabled
-                mode_text = "ON" if state.sat_preview_enabled else "OFF"
-                print(
-                    f"[sat-preview] mode: {mode_text} "
-                    f"(zoom={state.default_sat_zoom})"
-                )
-                if not state.sat_preview_enabled and state.sat_preview_visible:
-                    try:
-                        cv2.destroyWindow(state.sat_preview_window_name)
-                    except cv2.error:
-                        pass
-                    state.sat_preview_visible = False
-                    state.sat_preview_last_center = None
-                redraw = True
+                if not is_viz_mode:
+                    state.sat_preview_enabled = not state.sat_preview_enabled
+                    mode_text = "ON" if state.sat_preview_enabled else "OFF"
+                    print(
+                        f"[sat-preview] mode: {mode_text} "
+                        f"(zoom={state.default_sat_zoom})"
+                    )
+                    if not state.sat_preview_enabled and state.sat_preview_visible:
+                        try:
+                            cv2.destroyWindow(state.sat_preview_window_name)
+                        except cv2.error:
+                            pass
+                        state.sat_preview_visible = False
+                        state.sat_preview_last_center = None
+                    redraw = True
 
             elif _key_matches(key, KEY_TOGGLE_PROPAGATION):  # t : toggle front→tele propagation
-                if not is_front_session:
-                    print("[front→tele] toggle ignored (not front camera session)")
-                elif tele_ctx is None:
-                    print("[front→tele] toggle ignored (tele context unavailable)")
-                else:
-                    state.front_tele_propagation_enabled = (
-                        not state.front_tele_propagation_enabled
-                    )
-                    mode_text = "ON" if state.front_tele_propagation_enabled else "OFF"
-                    print(f"[front→tele] mode: {mode_text}")
-                    redraw = True
+                if not is_viz_mode:
+                    if not is_front_session:
+                        print("[front→tele] toggle ignored (not front camera session)")
+                    elif tele_ctx is None:
+                        print("[front→tele] toggle ignored (tele context unavailable)")
+                    else:
+                        state.front_tele_propagation_enabled = (
+                            not state.front_tele_propagation_enabled
+                        )
+                        mode_text = "ON" if state.front_tele_propagation_enabled else "OFF"
+                        print(f"[front→tele] mode: {mode_text}")
+                        redraw = True
 
             elif _key_matches(key, KEY_NEXT_SCENE):  # ] : next scene/folder
                 persist_current_entry(idx)
@@ -2675,10 +2852,10 @@ def annotate_session(
             if state.drag_idx is not None or state.cam_drag_idx is not None:
                 redraw = True
     finally:
-        if state.dirty:
+        if not is_viz_mode and state.dirty:
             persist_current_entry(idx)
             state.dirty = False
-        if state.sidecar_dirty:
+        if not is_viz_mode and state.sidecar_dirty:
             persist_sidecar()
         cv2.destroyWindow(win_name)
         if state.sat_preview_visible:
@@ -2690,7 +2867,10 @@ def annotate_session(
 
     plane_path = get_plane_path(gt_path)
     annotated = sum(1 for e in gt_data if e.get("planes_latlon"))
-    print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
+    if is_viz_mode:
+        print(f"  viewed → {plane_path}  ({annotated}/{n} entries annotated)")
+    else:
+        print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
     return nav_action
 
 
@@ -2735,6 +2915,24 @@ def parse_args() -> argparse.Namespace:
         help="Satellite map zoom level (default: 18, smaller is zoomed out).",
     )
     parser.add_argument(
+        "--mode",
+        choices=["label", "viz", "save"],
+        default="label",
+        help=(
+            "Run mode: 'label' keeps full interactive annotation "
+            "(default), 'viz' is read-only lightweight viewing, "
+            "'save' batch-saves viz-style JPGs."
+        ),
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help=(
+            "Output root for --mode save. Rendered JPGs are written as "
+            "{out-dir}/{date}/{scene}/{camera}/{timestamp}.jpg."
+        ),
+    )
+    parser.add_argument(
         "--window-on-terminal-monitor",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2761,6 +2959,9 @@ def main() -> int:
     cam_intrinsic_yaml = Path(args.cam_intrinsic_yaml).expanduser().resolve()
     scaled_width = max(1, int(round(args.width * DISPLAY_SCALE)))
     scaled_map_height = max(1, int(round(args.map_height * DISPLAY_SCALE)))
+    out_dir: Optional[Path] = None
+    if args.out_dir:
+        out_dir = Path(args.out_dir).expanduser().resolve()
     camera_distortion_map: Dict[str, np.ndarray] = {}
 
     if cam_intrinsic_yaml.exists():
@@ -2804,6 +3005,40 @@ def main() -> int:
         print(f"[ERROR] File not found: {gt_jsons[0]}", file=sys.stderr)
         return 2
 
+    if args.mode == "save":
+        if out_dir is None:
+            print(
+                "[ERROR] --out-dir is required when --mode save",
+                file=sys.stderr,
+            )
+            return 2
+        out_dir.mkdir(parents=True, exist_ok=True)
+        total_saved = 0
+        total_errors = 0
+        for gt_path in gt_jsons:
+            scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
+            print(f"\n[{scene_label}]")
+            try:
+                saved, errors = save_session_images(
+                    gt_path=gt_path,
+                    samples_root=samples_root,
+                    out_dir=out_dir,
+                    width=scaled_width,
+                    map_height=scaled_map_height,
+                    zoom=args.zoom,
+                    camera_distortion_map=camera_distortion_map,
+                )
+            except KeyboardInterrupt:
+                print("\n[Interrupted]")
+                break
+            total_saved += saved
+            total_errors += errors
+        print(
+            f"\nSave mode finished. saved={total_saved}  errors={total_errors}"
+        )
+        print("\nDone.")
+        return 0
+
     i = 0
     start_at_last = False
     while 0 <= i < len(gt_jsons):
@@ -2821,6 +3056,7 @@ def main() -> int:
                 start_at_last=start_at_last,
                 camera_distortion_map=camera_distortion_map,
                 front_tele_propagation_enabled=args.front_tele_propagation,
+                mode=args.mode,
             )
         except KeyboardInterrupt:
             print("\n[Interrupted]")
