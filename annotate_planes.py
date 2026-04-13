@@ -11,6 +11,7 @@ Controls:
   --mode label (default)            Full interactive labeling workflow
   --mode viz                        Read-only lightweight viewer
   --mode save                       Batch-save viz-style JPGs (no GUI)
+  r                                Toggle label ↔ viz mode
   Left-click          (satellite)  Add green annotation point
   Shift + Left-click  (satellite)  Drag nearest point to new position
   Ctrl + Left-click   (satellite)  Delete nearest point (+future frames)
@@ -89,6 +90,7 @@ KEY_ZOOM_OUT = {ord("-"), ord("_"), 45, 173, 189}
 KEY_ZOOM_IN = {ord("="), ord("+"), 61, 43, 171, 187}
 KEY_TOGGLE_SAT_PREVIEW = {ord("z"), ord("Z")}
 KEY_TOGGLE_PROPAGATION = {ord("t"), ord("T")}
+KEY_TOGGLE_MODE = {ord("r"), ord("R")}
 ZOOM_MIN = 3
 ZOOM_MAX = 20
 POINT_MATCH_TOL = 1e-9
@@ -1376,7 +1378,8 @@ def render_frame(
             f"Zoom: {zoom}  |  "
             f"Points: {len(points)}  |  "
             "Mode: VIZ (read-only)  |  "
-            f"[n]ext  [p]rev  [↑]/[↓] ±{FRAME_JUMP}  []] next-scene  [[] prev-scene  [q]uit  [+]/[-] zoom"
+            f"[n]ext  [p]rev  [↑]/[↓] ±{FRAME_JUMP}  []] next-scene  [[] prev-scene  "
+            "[r] toggle  [q]uit  [+]/[-] zoom"
         )
     else:
         status_text = (
@@ -1384,7 +1387,7 @@ def render_frame(
             f"Entry: {global_idx + 1}/{total_entries}  |  "
             f"Zoom: {zoom}  |  "
             f"Points: {len(points)}  |  "
-            f"[n]ext  [p]rev  []] next-scene  [q]uit  [+]/[-] zoom"
+            f"[n]ext  [p]rev  []] next-scene  [r] toggle  [q]uit  [+]/[-] zoom"
         )
         if front_tele_status is not None:
             status_text += f"  [t] front→tele: {front_tele_status}"
@@ -1445,6 +1448,7 @@ class AnnotatorState:
         self.sat_preview_w: int = 480
         self.sat_preview_h: int = 320
         self.sat_preview_last_center: Optional[Tuple[float, float]] = None
+        self.view_mode: str = "label"  # "label" | "viz"
 
 
 def _nearest_point_idx(
@@ -1673,6 +1677,14 @@ def make_mouse_callback(state: AnnotatorState):
 
         shift = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
         ctrl = bool(flags & cv2.EVENT_FLAG_CTRLKEY)
+
+        if state.view_mode != "label":
+            close_sat_preview()
+            state.drag_idx = None
+            state.cam_drag_idx = None
+            state.sat_drag_moved = False
+            state.sat_drag_plane_id = None
+            return
 
         if in_sat and state.sat_preview_enabled:
             show_sat_preview(x, sat_y)
@@ -1938,12 +1950,13 @@ def annotate_session(
     camera_distortion_map: Optional[Dict[str, np.ndarray]] = None,
     front_tele_propagation_enabled: bool = False,
     mode: str = "label",
-) -> str:
-    """Run an annotation session. Returns "next", "prev", or "exit"."""
+) -> Tuple[str, str]:
+    """Run an annotation session. Returns (action, mode)."""
     mode = str(mode).lower()
     if mode not in {"label", "viz"}:
         raise ValueError(f"unsupported mode: {mode}")
     is_viz_mode = mode == "viz"
+    front_tele_requested_enabled = bool(front_tele_propagation_enabled)
 
     # Keep tile cache scoped to one scene/folder session.
     _tile_cache.clear()
@@ -1992,7 +2005,13 @@ def annotate_session(
     # When annotating a "front" session, mirror labels to the matching tele
     # frame (timestamp-matched, ±TELE_PROPAGATION_TOL_NS).
     tele_ctx: Optional[TeleContext] = None
-    if is_front_session and not is_viz_mode:
+    tele_ctx_attempted = False
+
+    def ensure_tele_context_loaded() -> None:
+        nonlocal tele_ctx, tele_ctx_attempted
+        if tele_ctx_attempted or not is_front_session:
+            return
+        tele_ctx_attempted = True
         tele_gt_path = gt_path.parent.parent / "tele" / gt_path.name
         if tele_gt_path.exists():
             try:
@@ -2035,11 +2054,13 @@ def annotate_session(
                 f"[front→tele] no sibling 'tele/' found at {tele_gt_path}, "
                 "propagation disabled"
             )
+    if is_front_session and not is_viz_mode:
+        ensure_tele_context_loaded()
 
     n = len(gt_data)
     if n == 0:
         print(f"[warn] empty gt file: {gt_path}")
-        return "next"
+        return "next", mode
 
     scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
     win_name = f"Annotate Planes — {scene_label}"
@@ -2060,9 +2081,8 @@ def annotate_session(
     state.id_last_latlon = id_last_latlon
     state.frame_point_ids = frame_point_ids
     state.id_manual_keyframes = id_manual_keyframes
-    state.front_tele_propagation_enabled = bool(
-        front_tele_propagation_enabled and not is_viz_mode
-    )
+    state.front_tele_propagation_enabled = front_tele_requested_enabled
+    state.view_mode = mode
     if is_front_session:
         if is_viz_mode:
             print("[front→tele] disabled in viz mode (read-only)")
@@ -2466,11 +2486,60 @@ def annotate_session(
             )
         return frame_points, frame_ids, frame_pixels
 
+    def close_sat_preview_window() -> None:
+        if not state.sat_preview_visible:
+            return
+        try:
+            cv2.destroyWindow(state.sat_preview_window_name)
+        except cv2.error:
+            pass
+        state.sat_preview_visible = False
+        state.sat_preview_last_center = None
+
+    def switch_view_mode(target_mode: str) -> None:
+        nonlocal mode, is_viz_mode, redraw
+        target = str(target_mode).lower()
+        if target not in {"label", "viz"} or target == mode:
+            return
+
+        prev_mode = mode
+        if prev_mode == "label" and target == "viz":
+            # Preserve label edits before entering read-only mode.
+            persist_current_entry(idx)
+            state.dirty = False
+            state.pending_interp_id = None
+            state.pending_interp_frame_idx = None
+            state.drag_idx = None
+            state.cam_drag_idx = None
+            state.sat_drag_plane_id = None
+            state.sat_drag_moved = False
+            state.sat_preview_enabled = False
+            close_sat_preview_window()
+
+        mode = target
+        is_viz_mode = mode == "viz"
+        state.view_mode = mode
+
+        if is_front_session:
+            if is_viz_mode:
+                print("[front→tele] disabled in viz mode (read-only)")
+            else:
+                ensure_tele_context_loaded()
+                if tele_ctx is None:
+                    print("[front→tele] unavailable (no sibling tele context)")
+                else:
+                    tele_mode = (
+                        "ON" if state.front_tele_propagation_enabled else "OFF"
+                    )
+                    print(f"[front→tele] mode: {tele_mode}")
+
+        print(f"[mode] {prev_mode.upper()} -> {mode.upper()}")
+        redraw = True
+
     state.points, state.point_ids, state.points_pixel = load_frame_snapshot(idx)
     state.current_idx = idx
 
-    if not is_viz_mode:
-        cv2.setMouseCallback(win_name, make_mouse_callback(state))
+    cv2.setMouseCallback(win_name, make_mouse_callback(state))
 
     try:
         while True:
@@ -2802,6 +2871,9 @@ def annotate_session(
                     state.zoom += 1
                     redraw = True
 
+            elif _key_matches(key, KEY_TOGGLE_MODE):  # r : toggle label/viz mode
+                switch_view_mode("label" if is_viz_mode else "viz")
+
             elif _key_matches(key, KEY_TOGGLE_SAT_PREVIEW):  # z : toggle satellite preview
                 if not is_viz_mode:
                     state.sat_preview_enabled = not state.sat_preview_enabled
@@ -2871,7 +2943,7 @@ def annotate_session(
         print(f"  viewed → {plane_path}  ({annotated}/{n} entries annotated)")
     else:
         print(f"  saved → {plane_path}  ({annotated}/{n} entries annotated)")
-    return nav_action
+    return nav_action, mode
 
 
 # ---------------------------------------------------------------------------
@@ -3039,6 +3111,7 @@ def main() -> int:
         print("\nDone.")
         return 0
 
+    session_mode = args.mode if args.mode in {"label", "viz"} else "label"
     i = 0
     start_at_last = False
     while 0 <= i < len(gt_jsons):
@@ -3046,7 +3119,7 @@ def main() -> int:
         scene_label = "/".join(gt_path.parts[-4:-1])  # date/scene/camera
         print(f"\n[{scene_label}]")
         try:
-            action = annotate_session(
+            action, session_mode = annotate_session(
                 gt_path=gt_path,
                 samples_root=samples_root,
                 width=scaled_width,
@@ -3056,7 +3129,7 @@ def main() -> int:
                 start_at_last=start_at_last,
                 camera_distortion_map=camera_distortion_map,
                 front_tele_propagation_enabled=args.front_tele_propagation,
-                mode=args.mode,
+                mode=session_mode,
             )
         except KeyboardInterrupt:
             print("\n[Interrupted]")

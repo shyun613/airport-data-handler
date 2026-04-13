@@ -297,6 +297,7 @@ python annotate_planes.py \
 | `]` | 다음 scene/folder로 이동 |
 | `[` | 이전 scene/folder로 이동 |
 | `+` / `-` | 위성 줌 인/아웃 |
+| `r` | `label` ↔ `viz` 모드 전환 (`label → viz` 시 현재 프레임 즉시 저장) |
 | `z` | 위성 미리보기 창 ON/OFF 토글 (기본 OFF) |
 | `t` | front session에서만 `front→tele` 전이 ON/OFF 토글 |
 | `q` 또는 `Esc` | 종료 (자동 저장) |
@@ -312,9 +313,11 @@ python annotate_planes.py \
 | `]` | 다음 scene/folder로 이동 |
 | `[` | 이전 scene/folder로 이동 |
 | `+` / `-` | 위성 줌 인/아웃 |
+| `r` | `viz` ↔ `label` 모드 전환 |
 | `q` 또는 `Esc` | 종료 |
 
 `viz` 모드에서는 마우스 편집, `z`(위성 미리보기), `t`(front→tele 토글)가 비활성화되며 포인트 ID 텍스트는 숨김 처리됩니다.
+`r`로 바꾼 모드는 같은 실행 세션에서 scene 이동(`]`/`[`) 후에도 유지됩니다.
 
 `--mode save`:
 
