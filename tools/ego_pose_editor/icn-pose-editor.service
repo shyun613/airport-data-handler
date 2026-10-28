@@ -1,0 +1,13 @@
+[Unit]
+Description=ICN ego pose web annotation editor
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/albert/workspace/airport-data-handler
+ExecStart=/home/linuxbrew/.linuxbrew/bin/python3 -B tools/ego_pose_editor/server.py --data-dir /data/local/icn_pose_editor_20261020/data --host 0.0.0.0 --port 8765 --allowed-host 192.168.0.19 --allowed-host 192.168.0.22 --allowed-host 100.123.17.16 --allowed-host albert-srv --allowed-host albert-srv.tail2277d7.ts.net
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -2,6 +2,36 @@
 
 이 저장소는 ROS2 MCAP 백에서 ego pose / 이미지를 추출하고, 어노테이션·시각화를 수행하는 툴 모음입니다.
 
+## 웹 라벨링 도구 — Tailscale 접속
+
+서버에서 Python HTTP 서비스를 실행하고 Mac 등의 웹브라우저로 접속합니다. 화면은 카메라 영상과 위성지도를 함께 보여주며, 편집 결과를 서버에 자동 저장합니다.
+
+| 도구 | 코드 | 이 서버의 접속 주소 |
+|---|---|---|
+| 자차 위치·방향·사용 프레임 | `tools/ego_pose_editor/` | http://100.123.17.16:8765 |
+| 비행기 위치·ID·영상 좌표 | `tools/plane_editor/` | http://100.123.17.16:8766 |
+
+두 화면의 링크로 다른 도구를 새 탭에서 열 수 있습니다. 서비스와 이후 개발의 기준 저장소는 `airport-data-handler`이며, 기존 자차 데이터는 `/data/local/icn_pose_editor_20261020/data`를 그대로 사용합니다.
+
+비행기 편집기의 기본 데이터는 자차 편집기에서 사용 ON으로 선정한 **58개 폴더·14,905프레임**입니다. 이미지와 지도는 기존 SSD 자료를 참조하고, 비행기 라벨은 `/data/local/icn_plane_editor_20261028/data`에 별도로 저장합니다. 추론 결과를 GT로 자동 등록하지 않습니다.
+
+```bash
+# 처음 한 번만: 선택 프레임과 자차 위치를 읽어 독립적인 비행기 작업 자료 준비
+python3 tools/plane_editor/prepare.py \
+  --pose-data-dir /data/local/icn_pose_editor_20261020/data \
+  --selection-manifest /mnt/archive/checkpoints/cvf/outputs/ICN_ACCEPT_SCENARIOS_20261028/scenarios.json \
+  --output-dir /data/local/icn_plane_editor_20261028/data
+
+# 서버 실행 예: Tailscale 주소를 Host 허용 목록에 등록
+python3 tools/plane_editor/server.py \
+  --data-dir /data/local/icn_plane_editor_20261028/data \
+  --host 0.0.0.0 --port 8766 --allowed-host 100.123.17.16
+```
+
+준비 도구는 기존 출력 폴더를 덮어쓰지 않습니다. 서비스로 등록한 서버는 `systemctl --user status icn-pose-editor.service icn-plane-editor.service`로 확인합니다. 상세 조작·저장 형식은 각 도구의 README를 참고하세요.
+
+비행기 위치는 위성지도에서 추가·이동하고 ID를 유지할 수 있습니다. 카메라 보정 정보가 있으면 영상에 자동 투영하며, 보정 정보가 없는 thorlane에서는 영상 좌표를 수동 지정합니다. 원본 데스크톱 도구 `annotate_planes.py`도 보존되어 있습니다.
+
 ## 데이터 구조
 
 ```

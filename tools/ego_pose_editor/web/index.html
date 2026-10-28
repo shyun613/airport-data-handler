@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ICN · 자차 위치 편집기</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">↗</span><div><strong>ICN POSE</strong><small>자차 위치 · 방향 편집기</small></div></div>
+    <label class="search-label" for="scene-search">구간 찾기</label>
+    <input id="scene-search" type="search" placeholder="날짜, 폴더 이름 검색" autocomplete="off">
+    <div class="scene-summary"><span id="scene-count">데이터 읽는 중</span><span>구간</span></div>
+    <nav id="scene-list" aria-label="주행 구간"></nav>
+    <div class="sidebar-note"><span class="dot manual"></span> 직접 입력 <span class="dot interpolated"></span> 보간 <span class="dot nav"></span> 기존 측위</div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <div class="scene-heading"><div class="eyebrow" id="source-name">LOCAL ANNOTATION</div><h1 id="scene-title">데이터 준비 중…</h1></div>
+      <div class="header-actions"><a id="plane-editor-link" class="button subtle tool-link" href="#" target="_blank" rel="noopener" title="같은 서버의 비행기 위치 편집기를 새 탭에서 엽니다">✈ 비행기 위치</a><div class="scene-use-control"><label class="scene-use-label" title="이 프레임부터 다음 사용 기준점 전까지 적용 (D)"><input type="checkbox" id="scene-use" disabled><span class="switch"></span><span>시나리오 사용</span><kbd class="shortcut-key">D</kbd></label><span id="frame-use-status" class="frame-use-status" aria-live="polite">현재 프레임 미사용</span><span class="scene-use-hint">이 프레임부터 다음 사용 기준점 전까지 적용</span></div><button id="undo" class="button subtle" disabled title="실행 취소 (⌘/Ctrl Z)">↶ 실행 취소</button><span id="save-status" class="save-status" role="status" aria-live="polite">불러오는 중</span><button id="retry-save" class="button danger" hidden>저장 재시도</button><button id="help-button" class="icon-button" aria-label="단축키 도움말" title="단축키 도움말">?</button></div>
+    </header>
+    <div id="notice" class="notice" role="alert" hidden></div>
+    <section class="workspace" aria-label="프레임 위치 편집">
+      <section class="pane camera-pane">
+        <div class="pane-heading"><span><span class="panel-number">01</span> 전방 카메라</span><span id="frame-source" class="badge">위치 없음</span></div>
+        <div class="camera-stage"><img id="camera-image" alt="현재 프레임 전방 카메라" draggable="false"><div id="camera-loading" class="loading-overlay">이미지 불러오는 중…</div><div class="camera-caption"><span id="frame-name">—</span><span id="frame-time">—</span></div><div class="pose-overlay"><span class="overlay-label">현재 자차 위치</span><strong id="pose-overlay-value">지도를 클릭해 위치를 입력하세요</strong><span id="pose-overlay-source">—</span></div></div>
+        <div class="pose-fields"><label>위도 <input id="latitude" type="number" step="0.000001" placeholder="37.…" aria-label="자차 위도"></label><label>경도 <input id="longitude" type="number" step="0.000001" placeholder="126.…" aria-label="자차 경도"></label><label>방향각 <div class="heading-input"><input id="heading" type="number" step="0.1" placeholder="0" aria-label="자차 방향각"><span>°</span></div></label><button id="apply-pose" class="button subtle" disabled>적용</button></div>
+        <div class="field-note">방향각: 북쪽 0° · 동쪽 90° · 남쪽 180° · 서쪽 270°</div>
+      </section>
+      <section class="pane map-pane">
+        <div class="pane-heading"><span><span class="panel-number">02</span> 인천공항 위성 지도</span><div class="map-heading-controls"><label id="imagery-patch-control" class="follow-label imagery-patch-control" hidden title="이 구간의 해당 영역에만 최근 위성을 겹쳐 표시합니다. 끄면 기존 위성이 보입니다."><input id="imagery-patch-enabled" type="checkbox" checked> 최근 위성 패치</label><label class="follow-label"><input id="follow-pose" type="checkbox" checked> 프레임 위치 따라가기</label></div></div>
+        <div class="map-stage" id="map-stage"><canvas id="map-canvas" aria-label="위성 지도: 위치 모드에서 클릭해 자차 위치를 입력하고 중심점을 드래그해 이동, 방향 모드에서 바깥 고리를 드래그해 방향을 변경합니다" tabindex="0"></canvas><div class="map-modes" role="group" aria-label="지도 편집 모드"><button class="mode active" data-mode="position" aria-pressed="true" title="위치 편집 (P) · 모드 순환 (C)"><kbd class="shortcut-key">P</kbd><span class="mode-label">위치</span></button><button class="mode" data-mode="heading" aria-pressed="false" title="방향 편집 (H) · 모드 순환 (C)"><kbd class="shortcut-key">H</kbd><span class="mode-label">방향</span></button><button class="mode" data-mode="pan" aria-pressed="false" title="지도 이동 (M) · 모드 순환 (C)"><kbd class="shortcut-key">M</kbd><span class="mode-label">지도 이동</span></button><div class="mode-cycle-hint"><kbd class="shortcut-key">C</kbd> 모드 순환</div></div><div class="overview-wrap"><span>공항 전체 · 클릭하여 이동</span><canvas id="overview-canvas" aria-label="공항 전체 지도: 클릭하면 해당 위치로 이동" tabindex="0"></canvas></div><div class="zoom-controls"><button id="zoom-in" class="icon-button" aria-label="지도 확대">+</button><button id="zoom-out" class="icon-button" aria-label="지도 축소">−</button><button id="fit-map" class="icon-button" aria-label="전체 지도 보기" title="전체 지도 보기">⤢</button><button id="center-pose" class="icon-button" aria-label="자차 위치로 이동" title="자차 위치로 이동">⌖</button></div><div id="map-hint" class="map-hint">지도 클릭 → 위치 입력 · 중심점 드래그 → 위치 조정</div><div id="map-scale" class="map-scale"></div><div id="map-loading" class="loading-overlay">오프라인 위성 지도 불러오는 중…</div></div>
+        <div id="imagery-patch-credit" class="imagery-patch-credit" role="status" aria-live="polite" hidden></div>
+        <div class="map-legend"><span><i class="dot manual"></i> 직접 입력 기준점</span><span><i class="dot interpolated"></i> 보간 위치</span><span><i class="dot nav"></i> nav_fusion</span><span class="ring-key">○ 방향 조절 고리</span></div>
+      </section>
+    </section>
+    <footer class="transport">
+      <div class="timeline-heading"><span id="frame-counter">0 / 0 프레임</span><span id="annotation-count">직접 입력 0 · 보간 0</span><span id="duration-label">—</span></div>
+      <div class="timeline-wrap"><canvas id="timeline-marks" aria-hidden="true"></canvas><canvas id="timeline-use" role="img" aria-label="시나리오 사용 범위"></canvas><input id="frame-slider" type="range" min="0" max="0" value="0" step="1" aria-label="현재 프레임" disabled></div>
+      <div class="transport-controls"><div class="playback-controls"><button id="prev-frame" class="icon-button" aria-label="이전 프레임" title="이전 프레임 (←)">‹</button><button id="play-reverse" class="button subtle" aria-label="역방향 자동 재생" aria-pressed="false">◀ 역재생</button><button id="play-forward" class="button primary" aria-label="정방향 자동 재생" aria-pressed="false">▶ 재생</button><button id="next-frame" class="icon-button" aria-label="다음 프레임" title="다음 프레임 (→)">›</button><label class="speed-label">속도 <select id="playback-speed" aria-label="자동 재생 속도"><option value="0.5">0.5 fps</option><option value="1">1 fps</option><option value="2" selected>2 fps</option><option value="5">5 fps</option><option value="10">10 fps</option></select></label></div><div class="interpolation-controls"><span class="interpolation-note">직접 입력한 두 기준점 사이를 채웁니다</span><button id="interpolate" class="button accent" disabled title="위치·방향 보간 (V / I)">↔ 위치·방향 보간 <kbd class="shortcut-key">V</kbd></button></div></div>
+    </footer>
+  </main>
+  <dialog id="help-dialog"><div class="dialog-heading"><h2>작업 방법과 단축키</h2><button id="close-help" class="icon-button" aria-label="도움말 닫기">×</button></div><p>전방 영상을 보고 지도에 위치를 표시하세요. 수정은 자동 저장되며, 저장이 끝난 뒤 다음 프레임으로 이동합니다.</p><dl><dt>D · 시나리오 사용</dt><dd>현재 프레임의 사용 여부 전환 · 자동 저장. 이 프레임부터 다음 사용 기준점 전까지 적용</dd><dt>C · 지도 모드 순환</dt><dd>위치 → 방향 → 지도 이동 → 위치</dd><dt>P · 위치 모드</dt><dd>지도 클릭으로 입력, 중심점 드래그로 위치 조정</dd><dt>H · 방향 모드</dt><dd>포인트 바깥 고리를 드래그해 전방 방향 조정</dd><dt>M · 지도 이동</dt><dd>지도를 드래그해 이동. 모든 모드에서 휠로 확대·축소</dd><dt>← / →</dt><dd>이전 / 다음 프레임</dd><dt>Space</dt><dd>재생 / 정지</dd><dt>⌘ / Ctrl + Z</dt><dd>현재 구간의 마지막 저장 작업 실행 취소</dd><dt>V / I</dt><dd>직접 입력한 기준점 사이 위치·방향 보간</dd></dl><p class="muted">보간은 두 기준점 사이에만 적용됩니다. 기존 nav_fusion과 보간 결과를 직접 수정하면 직접 입력 기준점으로 저장됩니다. 시나리오 사용을 켜거나 끄면 현재 프레임이 사용 기준점이 되고, 다음 사용 기준점 직전까지 이어집니다. 다른 구간에는 이어지지 않습니다. 시간 막대 아래 초록색은 사용, 회색은 미사용, 흰 눈금은 사용 기준점입니다.</p></dialog>
+</body>
+</html>
